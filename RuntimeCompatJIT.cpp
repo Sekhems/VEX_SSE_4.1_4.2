@@ -5090,9 +5090,9 @@ static void InstallEntryWatchpoints() noexcept {
     // would put watchAddr in the entry region (outside watchEnd) and zero it out.
     const uintptr_t p1 = watchAddr;                                   // trailing page (window start)
     const uintptr_t p2 = (p1 && p1 + 0x1000 < watchEnd) ? p1 + 0x1000 : 0;   // leading page
-    uint32_t dr7 = 0x10001u;                                           // DR0: L0 + g0 (execute at entry)
-    if (p1) dr7 |= 0x104u;                                            // DR2: L2 + RW2=write
-    if (p2) dr7 |= 0x408u;                                            // DR3: L3 + RW3=write
+    uint32_t dr7 = 0x1u;                                               // DR0: L0 (execute at entry)
+    if (p1) dr7 |= 0x60010u;                                          // DR2: L2 + RW2=11 (memory write)
+    if (p2) dr7 |= 0x180040u;                                         // DR3: L3 + RW3=11 (memory write)
 
     // PASS 2: arm all threads with DR0=entry, DR2/DR3=window.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -5309,9 +5309,9 @@ static void AdvanceEntryWatchpoints() noexcept {
     const uintptr_t entry = g_watchEntry;
     uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
     if (p2 >= g_watchEnd) p2 = 0;
-    uint32_t dr7 = 0x10001u;                                           // DR0: entry execute
-    if (p1) dr7 |= 0x104u;                                            // DR2: write
-    if (p2) dr7 |= 0x408u;                                            // DR3: write
+    uint32_t dr7 = 0x1u;                                               // DR0: L0 (execute at entry)
+    if (p1) dr7 |= 0x60010u;                                          // DR2: L2 + RW2=11 (memory write)
+    if (p2) dr7 |= 0x180040u;                                         // DR3: L3 + RW3=11 (memory write)
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
     THREADENTRY32 te{};
@@ -5354,9 +5354,9 @@ static void RearmThreadWatchpoints(CONTEXT* c) noexcept {
     const uintptr_t entry = g_watchEntry;
     uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
     if (p2 >= g_watchEnd) p2 = 0;
-    uint32_t dr7 = 0x10001u;                                           // DR0: entry execute
-    if (p1) dr7 |= 0x104u;                                            // DR2: write
-    if (p2) dr7 |= 0x408u;                                            // DR3: write
+    uint32_t dr7 = 0x1u;                                               // DR0: L0 (execute at entry)
+    if (p1) dr7 |= 0x60010u;                                          // DR2: L2 + RW2=11 (memory write)
+    if (p2) dr7 |= 0x180040u;                                         // DR3: L3 + RW3=11 (memory write)
     c->Dr0 = static_cast<DWORD64>(entry);
     c->Dr2 = static_cast<DWORD64>(p1);
     c->Dr3 = static_cast<DWORD64>(p2);
@@ -6095,14 +6095,14 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         const uintptr_t dr3 = static_cast<uintptr_t>(ep->ContextRecord->Dr3);
         const uint32_t dr7 = static_cast<uint32_t>(ep->ContextRecord->Dr7);
         uintptr_t trigger = 0;
-        if (dr7 & 0x10000u) trigger = dr0;                         // DR0: entry execute breakpoint
-        else if (dr7 & 0x100u) trigger = dr2;                      // DR2: write watchpoint (trailing)
-        else if (dr7 & 0x400u) trigger = dr3;                      // DR3: write watchpoint (leading)
+        if (dr7 & 0x1u) trigger = dr0;                               // DR0: L0 (entry execute breakpoint)
+        else if (dr7 & 0x60010u) trigger = dr2;                      // DR2: L2+RW2=11 (write watchpoint trailing)
+        else if (dr7 & 0x180040u) trigger = dr3;                     // DR3: L3+RW3=11 (write watchpoint leading)
         if (!trigger) return EXCEPTION_CONTINUE_SEARCH;
-        if (dr7 & 0x10000u) { ep->ContextRecord->Dr0 = 0; ep->ContextRecord->Dr7 &= ~0x10001u; }  // entry already executed: drop DR0
+        if (dr7 & 0x1u) { ep->ContextRecord->Dr0 = 0; ep->ContextRecord->Dr7 &= ~0x1u; }  // entry already executed: drop DR0
         else {
-            if (dr7 & 0x100u) { ep->ContextRecord->Dr2 = 0; ep->ContextRecord->Dr7 &= ~0x104u; }
-            if (dr7 & 0x400u) { ep->ContextRecord->Dr3 = 0; ep->ContextRecord->Dr7 &= ~0x408u; }
+            if (dr7 & 0x60010u) { ep->ContextRecord->Dr2 = 0; ep->ContextRecord->Dr7 &= ~0x60010u; }
+            if (dr7 & 0x180040u) { ep->ContextRecord->Dr3 = 0; ep->ContextRecord->Dr7 &= ~0x180040u; }
         }
         // If a scan is already in flight (RunEntryScan returned false), this thread's firing bits were
         // cleared but nothing re-armed it -> re-arm from the current window so it is not deaf to the
