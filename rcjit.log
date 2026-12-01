@@ -1,3 +1,0 @@
-RuntimeCompatJIT init: host SSE4.2=1
-hooked import IsProcessorFeaturePresent
-main module code looks packed/encrypted; will scan once it is decrypted
