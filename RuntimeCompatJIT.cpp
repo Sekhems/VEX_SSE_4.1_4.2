@@ -5330,25 +5330,11 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         } catch (...) {}
         if (g_prescan) InterlockedExchange(&g_prescanPending, 1);
         Log("entry scan: %zu decrypted page(s) trap-scanned\r\n", scanned);
-        // Switch from hardware write watchpoints (2-page DR2/DR3 limit) to page-protection:
-        // make every .text page PAGE_EXECUTE_READ so each decryption write AVs. The AV handler
-        // arms a per-page DR2, and after the write completes the DR2 single-step scans the page.
-        // This catches EVERY decrypted page, not just the 2 watched by DR2/DR3.
-        if (!g_pageProtectionActive) {
-            DisarmEntryBreakpoint();
-            // DisarmEntryBreakpoint clears DR0/DR2/DR3 on all OTHER threads (SuspendAll skips self).
-            // Clear the current (VEH) thread's debug registers too, so the stale entry watchpoints
-            // cannot fire on the old watch pages after we switch to page-protection mode.
-            CONTEXT selfCtx{};
-            selfCtx.ContextFlags = CONTEXT_CONTROL;
-            if (GetThreadContext(GetCurrentThread(), &selfCtx)) {
-                selfCtx.Dr0 = 0; selfCtx.Dr2 = 0; selfCtx.Dr3 = 0; selfCtx.Dr7 = 0;
-                SetThreadContext(GetCurrentThread(), &selfCtx);
-            }
-            const size_t np = ProtectImageTextPages();
-            g_pageProtectionActive = 1;
-            Log("image .text pages protected as EXECUTE_READ: %zu page(s); write-AV catch armed\r\n", np);
-        }
+        // The packer manages page protections itself (VirtualProtect RW -> write -> EXECUTE_READ),
+        // so hardware/page-protection watchpoints do not catch decryption writes. Decryption catching
+        // is handled by the VirtualProtect inline hook (InlineHookVirtualProtect): when the packer
+        // calls VirtualProtect to make a page executable, the hook scans it before returning.
+        DisarmEntryBreakpoint();
     }
     InterlockedExchange(&g_entryScanBusy, 0);
     return true;
@@ -5435,6 +5421,11 @@ static std::vector<IatHook> g_iatHooks;
 static SRWLOCK g_iatLock = SRWLOCK_INIT;
 static uint8_t* g_ipfpAddr = nullptr;
 static uint8_t g_ipfpOrig[12]{};
+static uint8_t* g_vpAddr = nullptr;          // kernel32!VirtualProtect inline-hook target
+static uint8_t g_vpOrig[12]{};              // original prologue bytes of VirtualProtect
+static uint8_t* g_vpTramp = nullptr;         // trampoline: original prologue + jmp back to VirtualProtect+12
+typedef BOOL (WINAPI* VP_t)(LPVOID, SIZE_T, DWORD, PDWORD);
+static VP_t RealVirtualProtect = nullptr;   // set by InlineHookVirtualProtect to the trampoline
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static IPFP_t g_realIpfp = nullptr;
 static GEXSF_t g_realGexsf = nullptr;
@@ -5771,6 +5762,57 @@ static void InlineHookIpfp() noexcept {
     Log("inline hook: kernelbase!IsProcessorFeaturePresent\r\n");
 }
 
+// kernel32!VirtualProtect inline hook: the packer manages page protections itself
+// (VirtualProtect RW -> write decrypted code -> VirtualProtect EXECUTE_READ). This hook
+// intercepts the call that makes a page executable and trap-scans it before returning,
+// so every decrypted page is scanned at the exact moment it becomes executable - before
+// the game can execute the CPUID/XGETBV/TZCNT/LZCNT checks in it.
+static BOOL WINAPI Hook_VirtualProtect(LPVOID addr, SIZE_T size, DWORD newProt, PDWORD oldProt) {
+    BOOL result = RealVirtualProtect(addr, size, newProt, oldProt);
+    // Only scan when the page is being made executable (EXECUTE_READ or EXECUTE_READWRITE)
+    // and the address falls inside the exe image range.
+    if (result && g_exeBase && (newProt == PAGE_EXECUTE_READ || newProt == PAGE_EXECUTE_READWRITE) && addr) {
+        const uintptr_t page = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(0xFFF);
+        if (page >= g_exeBase && page < g_exeBase + 0x10000000) {   // 256 MiB upper bound (image is ~147 MB)
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(addr, &mbi, sizeof(mbi)) >= sizeof(mbi) && mbi.Type == MEM_IMAGE) {
+                ScanOnePage(page);
+            }
+        }
+    }
+    return result;
+}
+static void InlineHookVirtualProtect() noexcept {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto* p = k32 ? reinterpret_cast<uint8_t*>(GetProcAddress(k32, "VirtualProtect")) : nullptr;
+    if (!p) return;
+    DWORD old{};
+    if (g_vpAddr) return;                                  // already hooked
+    if (!VirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) return;
+    std::memcpy(g_vpOrig, p, sizeof(g_vpOrig)); g_vpAddr = p;
+    // Save a callable pointer to the original by copying the prologue + a jmp back into the
+    // original code. The original VirtualProtect prologue is 12 bytes; we replace them with
+    // mov rax,imm64; jmp rax -> Hook_VirtualProtect. To call the real function, we build a
+    // trampoline: the saved 12 original bytes + jmp back to p+12.
+    g_vpTramp = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    auto* tr = g_vpTramp;
+    if (!tr) { VirtualProtect(p, 16, old, &old); return; }
+    std::memcpy(tr, g_vpOrig, sizeof(g_vpOrig));            // original prologue
+    tr[12] = 0xE9;                                          // jmp rel32
+    const int32_t delta = static_cast<int32_t>(reinterpret_cast<uintptr_t>(p + 12) - reinterpret_cast<uintptr_t>(tr + 13));
+    std::memcpy(tr + 13, &delta, 4);
+    // Install the hook: mov rax, Hook_VirtualProtect; jmp rax
+    uint8_t code[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };
+    void* fn = reinterpret_cast<void*>(&Hook_VirtualProtect);
+    std::memcpy(code + 2, &fn, 8);
+    std::memcpy(p, code, sizeof(code));
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof(code));
+    DWORD ig{}; VirtualProtect(p, 16, old, &ig);
+    // Set RealVirtualProtect to the trampoline so Hook_VirtualProtect can call the original.
+    RealVirtualProtect = reinterpret_cast<VP_t>(tr);
+    Log("inline hook: kernel32!VirtualProtect (decryption page scan on EXECUTE_READ)\r\n");
+}
+
 // Undo every hook that points into this DLL (IAT entries, the kernelbase inline hook, the unhandled-exception filter):
 // after FreeLibrary they would call into unmapped memory.
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep);
@@ -5796,6 +5838,17 @@ static void UnhookAll() noexcept {
             DWORD ig{}; VirtualProtect(g_ipfpAddr, 16, old, &ig);
         }
         g_ipfpAddr = nullptr;
+    }
+    if (g_vpAddr) {
+        DWORD old{};
+        if (VirtualProtect(g_vpAddr, 16, PAGE_EXECUTE_READWRITE, &old)) {
+            std::memcpy(g_vpAddr, g_vpOrig, sizeof(g_vpOrig));
+            FlushInstructionCache(GetCurrentProcess(), g_vpAddr, sizeof(g_vpOrig));
+            DWORD ig{}; VirtualProtect(g_vpAddr, 16, old, &ig);
+        }
+        g_vpAddr = nullptr;
+        g_vpTramp = nullptr;
+        RealVirtualProtect = nullptr;
     }
     LPTOP_LEVEL_EXCEPTION_FILTER cur = SetUnhandledExceptionFilter(g_prevUef);
     if (cur && cur != CrashFilter) SetUnhandledExceptionFilter(cur);   // the game installed its own: keep it
@@ -6401,7 +6454,8 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     InterlockedExchange(&rcjit::g_stopWorker, 0);
     if (!rcjit::g_hotEvent) rcjit::g_hotEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     rcjit::EarlyInstall();                       // CPUID/XGETBV/TZCNT/LZCNT traps + import hooks
-	if (rcjit::g_inlineHook) rcjit::InlineHookIpfp();
+    if (rcjit::g_inlineHook) rcjit::InlineHookIpfp();
+    if (rcjit::g_inlineHook) rcjit::InlineHookVirtualProtect();
     if (rcjit::g_scanModules) rcjit::RegisterModuleNotifications();
     rcjit::g_worker = CreateThread(nullptr, 0, rcjit::WorkerMain, nullptr, 0, nullptr);
     return TRUE;
