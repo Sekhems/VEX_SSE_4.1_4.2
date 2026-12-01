@@ -1,0 +1,11 @@
+[23:46:04.678] === RCJITInject start ===
+[23:46:04.678] Loading config: rcjit_inject.ini
+[23:46:04.678] DLL: F:\Assassins.Creed.Black.Flag.Resynced.Deluxe.Edition-InsaneRamZes\RuCoJIT.dll
+[23:46:04.678] Local export check (PE parse, no DllMain)...
+[23:46:04.678] Export RuntimeCompatJIT_Initialize found at RVA 0x26040.
+[23:46:04.678] Started PID 5572 suspended
+[23:46:05.173] LoadLibraryW OK, remote HMODULE=0x000000007EA30000
+[23:46:05.173] Remote init at 00007FFC7EA56040 (base=00007FFC7EA30000 + rva=0x26040)
+[23:46:05.221] Remote RuntimeCompatJIT_Initialize returned 1
+[23:46:05.221] RuntimeCompatJIT_Initialize OK.
+[23:46:05.221] Resumed. JIT should be active.
