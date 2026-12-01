@@ -4732,18 +4732,26 @@ static size_t ScanPagesForTraps(HMODULE mod, bool requireDecrypted, size_t maxPa
         // table in memory (no section carries IMAGE_SCN_MEM_EXECUTE) - in that case fall back to the
         // whole image range (base .. base+SizeOfImage); LooksLikeCode gates which pages actually get
         // trap-scanned, so encrypted/non-code pages are skipped safely.
+        // NOTE: __try forbids C++ objects with destructors (e.g. std::vector) anywhere in this
+        // function, so use a fixed raw array (max 96 sections) instead of std::vector.
         struct Range { DWORD rva; size_t size; };
-        std::vector<Range> ranges;
+        Range ranges[96];
+        size_t nRanges = 0;
         auto* sec = IMAGE_FIRST_SECTION(nt);
         for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
             if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-            ranges.push_back({ sec[si].VirtualAddress, sec[si].Misc.VirtualSize });
+            if (nRanges < 96) ranges[nRanges].rva = sec[si].VirtualAddress;
+            if (nRanges < 96) ranges[nRanges].size = sec[si].Misc.VirtualSize;
+            if (nRanges < 96) ++nRanges;
         }
-        if (ranges.empty()) {
+        if (nRanges == 0) {
             // Obfuscated section table: scan the whole mapped image, page by page.
-            ranges.push_back({ 0, static_cast<size_t>(nt->OptionalHeader.SizeOfImage) });
+            ranges[0].rva = 0;
+            ranges[0].size = static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
+            nRanges = 1;
         }
-        for (const auto& r : ranges) {
+        for (size_t ri = 0; ri < nRanges; ++ri) {
+            const Range& r = ranges[ri];
             if (r.size < 0x1000) continue;
             const uint8_t* b = base + r.rva;
             for (size_t off = 0; off < r.size && scanned < maxPages; off += 0x1000) {
