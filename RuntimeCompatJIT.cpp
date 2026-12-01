@@ -5083,10 +5083,11 @@ static void InstallEntryWatchpoints() noexcept {
     // EntryWatchRange already resolved a best-effort entry (PE header or page-scan fallback).
     if (realEntry) entry = realEntry;
 
-    // Set the watch window to start right after the entry page: the decryption stub decrypts the next
-    // .text page and writes it, so the write watchpoint fires immediately.
-    watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
-    if (watchAddr >= watchEnd) watchAddr = 0;
+    // Use the watchAddr computed by EntryWatchRange. Do NOT recompute it here: EntryWatchRange
+    // already handles the case where entry is outside the MEM_IMAGE region (packed exe maps the
+    // entry stub separately) and sets watchAddr to base+0x1000 to cover the MEM_IMAGE region
+    // where the decryption stub actually writes decrypted .text pages. Recomputing from entry
+    // would put watchAddr in the entry region (outside watchEnd) and zero it out.
     const uintptr_t p1 = watchAddr;                                   // trailing page (window start)
     const uintptr_t p2 = (p1 && p1 + 0x1000 < watchEnd) ? p1 + 0x1000 : 0;   // leading page
     uint32_t dr7 = 0x10001u;                                           // DR0: L0 + g0 (execute at entry)
