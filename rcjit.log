@@ -1,0 +1,34 @@
+RuntimeCompatJIT init: host SSE4.2=1
+hooked import IsProcessorFeaturePresent
+main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=00000000002BC000 ldr=00007FFCBAFD08A0 listFlink=0000000000634690 entry=0000000000634690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=00000000002BC000 ldr=00007FFCBAFD08A0 listFlink=0000000000634690 entry=0000000000634690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry watchpoint diag: tid=5100 rip=00007FFCBAEDFBC0
+entry watchpoint diag: tid=8108 rip=00007FFCBAF63314
+entry watchpoint diag: tid=5284 rip=00007FFCBAF63314
+entry watchpoint diag: tid=412 rip=00007FFCBAF63314
+entry watchpoint diag: tid=2268 rip=00007FFCBAF615B4
+entry watchpoint diag: 5 thread(s), 0 with exe RIP, realEntry=0000000000000000
+entry watchpoint arm: tid=5100 rip=00007FFCBAEDFBC0 armed
+entry watchpoint arm: tid=8108 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=5284 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=412 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=2268 rip=00007FFCBAF615B4 armed
+entry watchpoints armed: entry=000000015DE26000 watch=0000000140001000..0000000140002000 (5/5 thread(s))
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=00000000002BC000 ldr=00007FFCBAFD08A0 listFlink=0000000000634690 entry=0000000000634690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry trap (0xCC) installed at 000000015DE26000
+inline hook: kernelbase!IsProcessorFeaturePresent
+CRASH code=0xC0000005 rip=0000000000000000 ?+0x0 bytes: <unreadable>
+  AV write at 0000000000000000
