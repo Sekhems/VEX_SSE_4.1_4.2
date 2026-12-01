@@ -5419,13 +5419,13 @@ typedef DWORD64 (WINAPI* GEXSF_t)(void);
 struct IatHook { ULONGLONG* thunk; ULONGLONG orig; ULONGLONG repl; };
 static std::vector<IatHook> g_iatHooks;
 static SRWLOCK g_iatLock = SRWLOCK_INIT;
+typedef LONG (WINAPI* NtPV_t)(HANDLE, PVOID*, PULONG, ULONG, PULONG);
 static uint8_t* g_ipfpAddr = nullptr;
 static uint8_t g_ipfpOrig[12]{};
-static uint8_t* g_vpAddr = nullptr;          // kernel32!VirtualProtect inline-hook target
-static uint8_t g_vpOrig[12]{};              // original prologue bytes of VirtualProtect
-static uint8_t* g_vpTramp = nullptr;         // trampoline: original prologue + jmp back to VirtualProtect+12
-typedef BOOL (WINAPI* VP_t)(LPVOID, SIZE_T, DWORD, PDWORD);
-static VP_t RealVirtualProtect = nullptr;   // set by InlineHookVirtualProtect to the trampoline
+static uint8_t* g_vpAddr = nullptr;          // ntdll!NtProtectVirtualMemory inline-hook target
+static uint8_t g_vpOrig[12]{};              // original prologue bytes of NtProtectVirtualMemory
+static uint8_t* g_vpTramp = nullptr;         // trampoline: original prologue + jmp back to NtProtectVirtualMemory+12
+static NtPV_t RealNtPV = nullptr;           // set by InlineHookVirtualProtect to the trampoline
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static IPFP_t g_realIpfp = nullptr;
 static GEXSF_t g_realGexsf = nullptr;
@@ -5762,20 +5762,26 @@ static void InlineHookIpfp() noexcept {
     Log("inline hook: kernelbase!IsProcessorFeaturePresent\r\n");
 }
 
-// kernel32!VirtualProtect inline hook: the packer manages page protections itself
-// (VirtualProtect RW -> write decrypted code -> VirtualProtect EXECUTE_READ). This hook
-// intercepts the call that makes a page executable and trap-scans it before returning,
-// so every decrypted page is scanned at the exact moment it becomes executable - before
-// the game can execute the CPUID/XGETBV/TZCNT/LZCNT checks in it.
-static BOOL WINAPI Hook_VirtualProtect(LPVOID addr, SIZE_T size, DWORD newProt, PDWORD oldProt) {
-    BOOL result = RealVirtualProtect(addr, size, newProt, oldProt);
+// ntdll!NtProtectVirtualMemory inline hook: the packer manages page protections itself
+// (VirtualProtect RW -> write decrypted code -> VirtualProtect EXECUTE_READ). VirtualProtect
+// in kernel32 is just a wrapper that calls NtProtectVirtualMemory in ntdll. The packer hooks
+// the kernel32 wrapper with a detours-style trampoline (48 FF 25 = jmp [rip+...]), which
+// conflicts with a direct inline hook on kernel32!VirtualProtect. Hooking the ntdll底层
+// function avoids the conflict and still intercepts every protection change.
+// When the packer makes a page executable, this hook trap-scans it before returning, so every
+// decrypted page is scanned at the exact moment it becomes executable - before the game can
+// execute the CPUID/XGETBV/TZCNT/LZCNT checks in it.
+
+static LONG WINAPI Hook_NtProtectVirtualMemory(HANDLE hProc, PVOID* baseAddr, PULONG size,
+                                               ULONG newProt, PULONG oldProt) {
+    LONG result = RealNtPV(hProc, baseAddr, size, newProt, oldProt);
     // Only scan when the page is being made executable (EXECUTE_READ or EXECUTE_READWRITE)
     // and the address falls inside the exe image range.
-    if (result && g_exeBase && (newProt == PAGE_EXECUTE_READ || newProt == PAGE_EXECUTE_READWRITE) && addr) {
-        const uintptr_t page = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(0xFFF);
+    if (result >= 0 && g_exeBase && (newProt == PAGE_EXECUTE_READ || newProt == PAGE_EXECUTE_READWRITE) && baseAddr && *baseAddr) {
+        const uintptr_t page = reinterpret_cast<uintptr_t>(*baseAddr) & ~static_cast<uintptr_t>(0xFFF);
         if (page >= g_exeBase && page < g_exeBase + 0x10000000) {   // 256 MiB upper bound (image is ~147 MB)
             MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(addr, &mbi, sizeof(mbi)) >= sizeof(mbi) && mbi.Type == MEM_IMAGE) {
+            if (VirtualQuery(*baseAddr, &mbi, sizeof(mbi)) >= sizeof(mbi) && mbi.Type == MEM_IMAGE) {
                 ScanOnePage(page);
             }
         }
@@ -5783,17 +5789,14 @@ static BOOL WINAPI Hook_VirtualProtect(LPVOID addr, SIZE_T size, DWORD newProt, 
     return result;
 }
 static void InlineHookVirtualProtect() noexcept {
-    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    auto* p = k32 ? reinterpret_cast<uint8_t*>(GetProcAddress(k32, "VirtualProtect")) : nullptr;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto* p = ntdll ? reinterpret_cast<uint8_t*>(GetProcAddress(ntdll, "NtProtectVirtualMemory")) : nullptr;
     if (!p) return;
     DWORD old{};
     if (g_vpAddr) return;                                  // already hooked
     if (!VirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) return;
     std::memcpy(g_vpOrig, p, sizeof(g_vpOrig)); g_vpAddr = p;
-    // Save a callable pointer to the original by copying the prologue + a jmp back into the
-    // original code. The original VirtualProtect prologue is 12 bytes; we replace them with
-    // mov rax,imm64; jmp rax -> Hook_VirtualProtect. To call the real function, we build a
-    // trampoline: the saved 12 original bytes + jmp back to p+12.
+    // Build a trampoline: the saved 12 original bytes + jmp back to p+12.
     g_vpTramp = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* tr = g_vpTramp;
     if (!tr) { VirtualProtect(p, 16, old, &old); return; }
@@ -5801,18 +5804,16 @@ static void InlineHookVirtualProtect() noexcept {
     tr[12] = 0xE9;                                          // jmp rel32
     const int32_t delta = static_cast<int32_t>(reinterpret_cast<uintptr_t>(p + 12) - reinterpret_cast<uintptr_t>(tr + 13));
     std::memcpy(tr + 13, &delta, 4);
-    // Set RealVirtualProtect BEFORE installing the hook patch: if another thread calls
-    // VirtualProtect between the patch and this assignment, Hook_VirtualProtect would
-    // call RealVirtualProtect == nullptr -> jump to 0x0 -> crash (AV write at 0x0).
-    RealVirtualProtect = reinterpret_cast<VP_t>(tr);
-    // Install the hook: mov rax, Hook_VirtualProtect; jmp rax
+    // Set RealNtPV BEFORE installing the hook patch (same race-condition fix as before).
+    RealNtPV = reinterpret_cast<NtPV_t>(tr);
+    // Install the hook: mov rax, Hook_NtProtectVirtualMemory; jmp rax
     uint8_t code[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };
-    void* fn = reinterpret_cast<void*>(&Hook_VirtualProtect);
+    void* fn = reinterpret_cast<void*>(&Hook_NtProtectVirtualMemory);
     std::memcpy(code + 2, &fn, 8);
     std::memcpy(p, code, sizeof(code));
     FlushInstructionCache(GetCurrentProcess(), p, sizeof(code));
     DWORD ig{}; VirtualProtect(p, 16, old, &ig);
-    Log("inline hook: kernel32!VirtualProtect (decryption page scan on EXECUTE_READ)\r\n");
+    Log("inline hook: ntdll!NtProtectVirtualMemory (decryption page scan on EXECUTE_READ)\r\n");
 }
 
 // Undo every hook that points into this DLL (IAT entries, the kernelbase inline hook, the unhandled-exception filter):
@@ -5850,7 +5851,7 @@ static void UnhookAll() noexcept {
         }
         g_vpAddr = nullptr;
         g_vpTramp = nullptr;
-        RealVirtualProtect = nullptr;
+        RealNtPV = nullptr;
     }
     LPTOP_LEVEL_EXCEPTION_FILTER cur = SetUnhandledExceptionFilter(g_prevUef);
     if (cur && cur != CrashFilter) SetUnhandledExceptionFilter(cur);   // the game installed its own: keep it
