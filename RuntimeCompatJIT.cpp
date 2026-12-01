@@ -4345,7 +4345,7 @@ static void BoostAudioThreads() noexcept {
 // CPUID cannot be trapped by the CPU, and TZCNT/LZCNT silently execute as BSF/BSR on old CPUs,
 // so these instructions are found by walking functions from the PE exception table.
 // ---------------------------------------------------------------------------------------------
-enum TrapKind : uint8_t { kTrapCpuid = 1, kTrapXgetbv, kTrapTzcnt, kTrapLzcnt };
+enum TrapKind : uint8_t { kTrapCpuid = 1, kTrapXgetbv, kTrapTzcnt, kTrapLzcnt, kTrapEntry };
 struct TrapInfo {
     uint8_t kind{}, len{}, origByte{}, opSize{};
     int8_t dst{-1}, srcReg{-1}, base{-1}, index{-1};
@@ -4359,9 +4359,11 @@ std::unordered_set<uintptr_t> g_scannedPages;   // trap-scanned pages (absolute 
 int g_spoofMode = 1;                 // 0 = truthful, 1 = spoof every CPUID site in the exe, 2 = only sites listed in SpoofSites
 int g_spoofAvx2 = 1; // 1 = объявлять AVX2; 0 = только SSE4.2 + AVX128 (для игр с быстрым fallback-кодом)
 uintptr_t g_exeBase = 0;
-volatile LONG g_exeEntryArmed = 0;      // DR0 execute breakpoint armed on the exe entry point (main thread)
-volatile LONG g_entryScanBusy = 0;      // re-entrancy guard for the entry-breakpoint VEH scan
-volatile LONG g_prescanPending = 0;     // prescan requested (entry scan fired / module fully decrypted)
+volatile LONG g_entryWatchArmed = 0;   // DR0 (entry execute) + DR2/DR3 (.text write watchpoints) armed
+uintptr_t g_watchAddr = 0;             // current leading watchpoint page (diagnostics)
+uintptr_t g_watchEnd = 0;              // one past the last executable page (watchpoint limit)
+volatile LONG g_entryScanBusy = 0;     // re-entrancy guard for the entry/watch VEH scans
+volatile LONG g_prescanPending = 0;    // prescan requested (entry scan fired / module fully decrypted)
 uint32_t g_spoofRvas[64]{};
 uint32_t g_spoofRvaCount = 0;
 volatile LONG g_cpuidLogged = 0;
@@ -4401,6 +4403,10 @@ static void SpoofCpuid(int r[4], uint32_t leaf, uint32_t sub) noexcept {
     }
 }
 
+static bool RestoreTrapAt(uintptr_t addr) noexcept;
+static bool RunEntryScan(uintptr_t triggerAddr) noexcept;
+static void AdvanceEntryWatchpoints() noexcept;
+
 static LONG HandleTrapBreakpoint(EXCEPTION_POINTERS* ep) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
     TrapInfo ti;
@@ -4433,6 +4439,14 @@ const bool isExe = (ti.modBase == 0 || ti.modBase == g_exeBase);
         c->Rax = (static_cast<uint32_t>(c->Rcx) == 0) ? 7 : 0;   // XCR0 = x87|SSE|AVX
         c->Rdx = 0;
         break;
+    case kTrapEntry: {
+        // 0xCC on the exe entry: the entry page is decrypted, restore the original byte (it will be
+        // re-scanned by the incremental worker / entry scan) and scan the decrypted pages now.
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+        if (!RestoreTrapAt(addr)) return EXCEPTION_CONTINUE_SEARCH;
+        RunEntryScan(addr);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     case kTrapTzcnt:
     case kTrapLzcnt: {
         uint64_t v;
@@ -4503,6 +4517,24 @@ static bool InstallTrap(uintptr_t addr, uint8_t kind, const ZydisDecodedInstruct
         return false;
     }
     *p = 0xCC;
+    FlushInstructionCache(GetCurrentProcess(), p, 1);
+    DWORD ig{}; VirtualProtect(p, 1, oldProt, &ig);
+    return true;
+}
+
+// Restore a single 0xCC trap (rewrite the original byte, drop the entry from g_traps). Used by the
+// entry-trap VEH path so the entry byte is not left as 0xCC once it has fired.
+static bool RestoreTrapAt(uintptr_t addr) noexcept {
+    AcquireSRWLockExclusive(&g_trapLock);
+    auto it = g_traps.find(addr);
+    if (it == g_traps.end()) { ReleaseSRWLockExclusive(&g_trapLock); return false; }
+    const uint8_t origByte = it->second.origByte;
+    g_traps.erase(it);
+    ReleaseSRWLockExclusive(&g_trapLock);
+    auto* p = reinterpret_cast<uint8_t*>(addr);
+    DWORD oldProt{};
+    if (!VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+    *p = origByte;
     FlushInstructionCache(GetCurrentProcess(), p, 1);
     DWORD ig{}; VirtualProtect(p, 1, oldProt, &ig);
     return true;
@@ -4690,12 +4722,42 @@ static size_t ScanDecryptedPages(HMODULE mod, size_t maxPages) noexcept {
     return ScanPagesForTraps(mod, true, maxPages, nCpuid, nXgetbv, nTz, nLz);
 }
 
-// Arm a debug-register execute breakpoint on the exe's entry point, on the (suspended) main thread.
-// A DR breakpoint needs no memory modification, so it is safe even while the entry page is still
-// encrypted - unlike a 0xCC trap, which would corrupt the encrypted bytes. When the main thread
-// resumes, the first instruction hits DR0 -> EXCEPTION_SINGLE_STEP, which the VEH turns into an
-// immediate incremental trap scan (the entry page is decrypted by then, since execution reached it).
-static void InstallEntryBreakpoint() noexcept {
+// End of the executable sections + the first page boundary after the entry page: the DR2/DR3 write
+// watchpoints start there and advance as the decryption stub writes .text pages.
+static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd) noexcept {
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return false;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+    const uintptr_t entry = base + nt->OptionalHeader.AddressOfEntryPoint;
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    uintptr_t end = 0;
+    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+        if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const uintptr_t e = base + sec[si].VirtualAddress + sec[si].Misc.VirtualSize;
+        if (e > end) end = e;
+    }
+    if (!end) return false;
+    watchEnd = end;
+    watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
+    if (watchAddr >= watchEnd) watchAddr = 0;
+    return true;
+}
+
+// Arm hardware debug watchpoints on EVERY thread of the process:
+//   DR0 = exe entry, execute breakpoint (L0+g0)           - fires on the very first instruction;
+//   DR2 = .text page N,   write watchpoint (L2+RW2=W)     - trailing page of the decryption window;
+//   DR3 = .text page N+1, write watchpoint (L3+RW3=W)     - leading page of the decryption window.
+// Hardware debug registers need no memory modification, so this is safe on still-encrypted code. The
+// window is what kills the decryption race: the stub writes .text pages sequentially, and each write to
+// the watched page fires EXCEPTION_SINGLE_STEP, so the page is trap-scanned while it is being decrypted
+// - long before the game can jump into it (the polling scan alone loses this race: a chunk decrypts
+// faster than the worker polls). Arming every thread (instead of matching RIP == entry) removes any
+// dependence on identifying the main thread. Every step is logged so a failed arm is never silent.
+static void InstallEntryWatchpoints() noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     if (!exe) return;
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
@@ -4704,48 +4766,221 @@ static void InstallEntryBreakpoint() noexcept {
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
     const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
     if (!entry) return;
+    uintptr_t watchAddr = 0, watchEnd = 0;
+    if (!EntryWatchRange(watchAddr, watchEnd)) { Log("entry watchpoint arm: no executable sections\r\n"); return; }
+    const uintptr_t p1 = watchAddr;                                   // trailing page
+    const uintptr_t p2 = (p1 && p1 + 0x1000 < watchEnd) ? p1 + 0x1000 : 0;   // leading page
+    uint32_t dr7 = 0x10001u;                                           // DR0: L0 + g0 (execute at entry)
+    if (p1) dr7 |= 0x104u;                                            // DR2: L2 + RW2=write
+    if (p2) dr7 |= 0x408u;                                            // DR3: L3 + RW3=write
     const DWORD self = GetCurrentThreadId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    bool armed = false;
+    if (snap == INVALID_HANDLE_VALUE) { Log("entry watchpoint arm: thread snapshot failed (err %lu)\r\n", GetLastError()); return; }
+    int armedThreads = 0, seen = 0;
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
     if (Thread32First(snap, &te)) {
         do {
-            if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == self) continue;
-            HANDLE th = OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID);
-            if (!th) continue;
+            // Arm EVERY thread - INCLUDING self (the main thread running this code): DR0 must be set on
+            // the thread that later reaches the exe entry, or the entry never gets caught. The original
+            // code skipped self, which is why the breakpoint never armed.
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            ++seen;
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) { const DWORD e = GetLastError(); Log("entry watchpoint arm: OpenThread(%lu) failed (err %lu)\r\n", te.th32ThreadID, e); continue; }
             CONTEXT c{};
             c.ContextFlags = CONTEXT_ALL;
             DWORD prevSuspend = 0;
             if (!GetThreadContext(th, &c)) {                         // running threads need a suspend first
                 prevSuspend = SuspendThread(th);
-                if (prevSuspend == static_cast<DWORD>(-1)) { CloseHandle(th); continue; }
-                if (!GetThreadContext(th, &c)) { ResumeThread(th); CloseHandle(th); continue; }
+                if (prevSuspend == static_cast<DWORD>(-1)) { const DWORD e = GetLastError(); Log("entry watchpoint arm: SuspendThread(%lu) failed (err %lu)\r\n", te.th32ThreadID, e); CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { const DWORD e = GetLastError(); Log("entry watchpoint arm: GetThreadContext(%lu) failed (err %lu)\r\n", te.th32ThreadID, e); ResumeThread(th); CloseHandle(th); continue; }
             }
-            if (c.Rip == entry) {                                    // the main thread at the entry point
-                c.Dr0 = static_cast<DWORD64>(entry);
-                c.Dr7 = 0x10001u;                                    // L0 + g0: execute breakpoint on DR0
-                armed = SetThreadContext(th, &c) != FALSE;
-            }
+            c.Dr0 = static_cast<DWORD64>(entry);
+            c.Dr2 = static_cast<DWORD64>(p1);
+            c.Dr3 = static_cast<DWORD64>(p2);
+            c.Dr7 = dr7;
+            const bool ok = SetThreadContext(th, &c) != FALSE;
             if (prevSuspend != 0) ResumeThread(th);                  // restore the original suspend count
             CloseHandle(th);
-            if (armed) break;
+            if (ok) { ++armedThreads; Log("entry watchpoint arm: tid=%lu rip=%p armed\r\n", te.th32ThreadID, reinterpret_cast<void*>(c.Rip)); }
+            else { const DWORD e = GetLastError(); Log("entry watchpoint arm: tid=%lu rip=%p SetThreadContext failed (err %lu)\r\n", te.th32ThreadID, reinterpret_cast<void*>(c.Rip), e); }
         } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
-    if (armed) { g_exeEntryArmed = 1; Log("entry breakpoint (DR0) armed at %p\r\n", reinterpret_cast<void*>(entry)); }
+    if (armedThreads > 0) {
+        g_entryWatchArmed = 1;
+        g_watchAddr = p1;   // trailing page = window start; RunEntryScan checks page >= g_watchAddr
+        Log("entry watchpoints armed: entry=%p watch=%p..%p (%d/%d thread(s))\r\n",
+            reinterpret_cast<void*>(entry),
+            p1 ? reinterpret_cast<void*>(p1) : nullptr,
+            p2 ? reinterpret_cast<void*>(p2) : nullptr, armedThreads, seen);
+    }
+    else Log("entry watchpoints arm FAILED: entry=%p watch=%p (0/%d thread(s) seen)\r\n",
+             reinterpret_cast<void*>(entry), p1 ? reinterpret_cast<void*>(p1) : nullptr, seen);
 }
 
-// VEH-side handler for the entry DR0 breakpoint: the entry page is decrypted by now, so scan the
-// module's decrypted pages immediately (up to 256 pages) and ask the worker for a prescan.
-static void RunEntryScan() noexcept {
-    if (InterlockedCompareExchange(&g_entryScanBusy, 1, 0)) return;
+// Fallback entry trigger that needs no debug registers: a 0xCC on the exe entry point. Only installed
+// when the entry page already looks decrypted (the decryption stub is executable at load time), so no
+// encrypted byte is ever corrupted. Redundant when the DR watchpoints armed (DR0 fires first) but a
+// safety net if the DR arming failed entirely.
+static void InstallEntryTrap() noexcept {
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
+    if (!entry) return;
+    const uint8_t* page = reinterpret_cast<const uint8_t*>(entry & ~static_cast<uintptr_t>(0xFFF));
+    if (!LooksLikeCode(page, 0x1000)) { Log("entry trap: entry page not decrypted yet, skipped\r\n"); return; }
+    ZydisDecodedInstruction in{};
+    in.length = 1;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+    if (InstallTrap(entry, kTrapEntry, in, ops, g_exeBase))
+        Log("entry trap (0xCC) installed at %p\r\n", reinterpret_cast<void*>(entry));
+    else Log("entry trap (0xCC) install failed at %p\r\n", reinterpret_cast<void*>(entry));
+}
+
+// Trap-scan one specific page (used by the DR2/DR3 write watchpoints: the decryption stub just wrote
+// it, so scan it immediately - a full-module walk would be too slow per write).
+static void ScanOnePage(uintptr_t pageAddr) noexcept {
+    __try {
+        HMODULE exe = GetModuleHandleW(nullptr);
+        auto* base = reinterpret_cast<const uint8_t*>(exe);
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
+        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+        const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        if (!dd.VirtualAddress || !dd.Size) return;
+        auto* rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
+        const size_t nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
+        if (nrf == 0) return;
+        auto* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+            if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            const uint8_t* b = base + sec[si].VirtualAddress;
+            const size_t sz = sec[si].Misc.VirtualSize;
+            const uintptr_t s = reinterpret_cast<uintptr_t>(b);
+            if (pageAddr >= s && pageAddr < s + sz) {
+                const size_t off = pageAddr - s;
+                const size_t pageLen = std::min<size_t>(0x1000, sz - off);
+                ScanPageForTraps(exe, rf, nrf, static_cast<DWORD>(sec[si].VirtualAddress + static_cast<uint32_t>(off)),
+                                 b + off, pageLen, sz - off);
+                return;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
+// VEH-side handler for the entry debug-watchpoint system. Depending on the trigger:
+//   kTrapEntry  - entry 0xCC fired: entry page is decrypted; scan the decrypted pages (≤256).
+//   kTrapEntry  - DR0 fired (the exe entry): scan the decrypted pages (≤256) - the page under RIP is
+//                 decrypted by definition, the rest follows as the stub decrypts on.
+//   kTrapEntry  - DR2/DR3 write watchpoint fired: the decryption stub just wrote a .text page. Scan
+//                 THAT page only (a full-module walk per write would be too slow), advance the two
+//                 watchpoint pages to follow the decryption window forward, and arm them again on all
+//                 threads so the next write of the window is caught too.
+// Hardware watchpoints are per-thread, so the (re-)arming walks every thread again; the triggering
+// context is left intact (single step cleared, dr7 restored) and the fresh context is applied after.
+// Returns true if this call did the scan (i.e. it was not skipped because another scan is in flight).
+static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
+    if (InterlockedCompareExchange(&g_entryScanBusy, 1, 0)) return false;
     size_t scanned = 0;
-    try { scanned = ScanDecryptedPages(GetModuleHandleW(nullptr), 256); } catch (...) {}
+    const uintptr_t page = triggerAddr & ~static_cast<uintptr_t>(0xFFF);
+    if (page >= g_watchAddr && page < g_watchEnd && g_watchEnd) {
+        try { ScanOnePage(page); ++scanned; } catch (...) {}
+        // Advance the watchpoint window forward (one page per step) to follow the decryption.
+        uintptr_t p = page + 0x1000;
+        if (p >= g_watchEnd) p = 0;
+        g_watchAddr = p;
+        AdvanceEntryWatchpoints();
+        Log("entry watchpoint scan: page %p scanned, window advanced to %p\r\n",
+            reinterpret_cast<void*>(page), p ? reinterpret_cast<void*>(p) : nullptr);
+    } else {
+        try { scanned = ScanDecryptedPages(GetModuleHandleW(nullptr), 256); } catch (...) {}
+        if (g_prescan) InterlockedExchange(&g_prescanPending, 1);
+        Log("entry scan: %zu decrypted page(s) trap-scanned\r\n", scanned);
+    }
     InterlockedExchange(&g_entryScanBusy, 0);
-    if (g_prescan) InterlockedExchange(&g_prescanPending, 1);
-    Log("entry scan: %zu decrypted page(s) trap-scanned\r\n", scanned);
+    return true;
+}
+
+// (Re-)arm the two write watchpoints on every thread from the current window position. The exe entry
+// (DR0) is kept fixed. Runs on the VEH thread right after a watchpoint fired; the caller has already
+// cleared the single-step flag and restored dr7, so applying a fresh context here is safe.
+static void AdvanceEntryWatchpoints() noexcept {
+    if (!g_entryWatchArmed || !g_watchAddr || !g_watchEnd) return;
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
+    uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
+    if (p2 >= g_watchEnd) p2 = 0;
+    uint32_t dr7 = 0x10001u;                                           // DR0: entry execute
+    if (p1) dr7 |= 0x104u;                                            // DR2: write
+    if (p2) dr7 |= 0x408u;                                            // DR3: write
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            // NOTE: every thread is armed, including the triggering (decryption) one - its cleared
+            // DR2/DR3 would otherwise miss the next page write.
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_ALL;
+            DWORD prevSuspend = 0;
+            if (!GetThreadContext(th, &c)) {
+                prevSuspend = SuspendThread(th);
+                if (prevSuspend == static_cast<DWORD>(-1)) { CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { ResumeThread(th); CloseHandle(th); continue; }
+            }
+            c.Dr0 = static_cast<DWORD64>(entry);
+            c.Dr2 = static_cast<DWORD64>(p1);
+            c.Dr3 = static_cast<DWORD64>(p2);
+            c.Dr7 = dr7;
+            if (prevSuspend != 0) ResumeThread(th);
+            SetThreadContext(th, &c);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+}
+
+// Re-arm a single CONTEXT (the currently-executing trigger thread) with the current watchpoint window.
+// Used when RunEntryScan was skipped because another scan is in flight: the firing bits were cleared in
+// the VEH but the in-flight scan will not touch this thread's registers, so without this the thread
+// would stay deaf to the next decryption write.
+static void RearmThreadWatchpoints(CONTEXT* c) noexcept {
+    if (!g_entryWatchArmed || !c || !g_watchEnd) return;
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
+    uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
+    if (p2 >= g_watchEnd) p2 = 0;
+    uint32_t dr7 = 0x10001u;                                           // DR0: entry execute
+    if (p1) dr7 |= 0x104u;                                            // DR2: write
+    if (p2) dr7 |= 0x408u;                                            // DR3: write
+    c->Dr0 = static_cast<DWORD64>(entry);
+    c->Dr2 = static_cast<DWORD64>(p1);
+    c->Dr3 = static_cast<DWORD64>(p2);
+    c->Dr7 = dr7;
 }
 
 static void ScanModuleForTraps(HMODULE mod) noexcept {
@@ -4824,8 +5059,19 @@ static void EarlyInstall() noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     g_exeBase = reinterpret_cast<uintptr_t>(exe);
     HookImports(exe);
-    if (ModuleCodeLooksReady(exe)) ScanModuleForTraps(exe);
-    else { Log("main module code looks packed/encrypted; incremental scan armed (entry breakpoint set)\r\n"); InstallEntryBreakpoint(); }
+    if (ModuleCodeLooksReady(exe)) {
+        ScanModuleForTraps(exe);
+    } else {
+        Log("main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)\r\n");
+        uintptr_t wAddr = 0, wEnd = 0;
+        if (EntryWatchRange(wAddr, wEnd)) {
+            g_watchAddr = wAddr;
+            g_watchEnd = wEnd;
+            InstallEntryWatchpoints();
+            if (!g_entryWatchArmed) InstallEntryTrap();   // DR arming failed: fall back to the 0xCC entry trap
+        }
+        else Log("entry watchpoint arm: exe has no executable sections\r\n");
+    }
 }
 
 
@@ -5455,12 +5701,30 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         ep->ContextRecord->Rip = reinterpret_cast<DWORD64>(tr);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (code == EXCEPTION_SINGLE_STEP) {                    // DR0 execute breakpoint on the exe entry point
-        if (!g_exeEntryArmed || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
-        g_exeEntryArmed = 0;
-        ep->ContextRecord->Dr0 = 0;
-        ep->ContextRecord->Dr7 = 0;
-        RunEntryScan();
+    if (code == EXCEPTION_SINGLE_STEP) {
+        // Debug-watchpoint trigger (entry execute / .text write watchpoint). Identify WHICH register
+        // fired: DR0 = entry execute (L0+g0), DR2 = write to the trailing watched page, DR3 = write to
+        // the leading watched page. Clear only the firing bit + its register, then let RunEntryScan
+        // handle the scan (it re-arms the write watchpoints for the next decryption window).
+        if (!g_entryWatchArmed || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+        const uintptr_t dr0 = static_cast<uintptr_t>(ep->ContextRecord->Dr0);
+        const uintptr_t dr2 = static_cast<uintptr_t>(ep->ContextRecord->Dr2);
+        const uintptr_t dr3 = static_cast<uintptr_t>(ep->ContextRecord->Dr3);
+        const uint32_t dr7 = static_cast<uint32_t>(ep->ContextRecord->Dr7);
+        uintptr_t trigger = 0;
+        if (dr7 & 0x10000u) trigger = dr0;                         // DR0: entry execute breakpoint
+        else if (dr7 & 0x100u) trigger = dr2;                      // DR2: write watchpoint (trailing)
+        else if (dr7 & 0x400u) trigger = dr3;                      // DR3: write watchpoint (leading)
+        if (!trigger) return EXCEPTION_CONTINUE_SEARCH;
+        if (dr7 & 0x10000u) { ep->ContextRecord->Dr0 = 0; ep->ContextRecord->Dr7 &= ~0x10001u; }  // entry already executed: drop DR0
+        else {
+            if (dr7 & 0x100u) { ep->ContextRecord->Dr2 = 0; ep->ContextRecord->Dr7 &= ~0x104u; }
+            if (dr7 & 0x400u) { ep->ContextRecord->Dr3 = 0; ep->ContextRecord->Dr7 &= ~0x408u; }
+        }
+        // If a scan is already in flight (RunEntryScan returned false), this thread's firing bits were
+        // cleared but nothing re-armed it -> re-arm from the current window so it is not deaf to the
+        // next decryption write.
+        if (!RunEntryScan(trigger)) RearmThreadWatchpoints(ep->ContextRecord);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) {
@@ -5523,19 +5787,19 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
     return VehFallback(ep);          // было: return ok ? ... : EXCEPTION_CONTINUE_SEARCH; EXCEPTION_CONTINUE_SEARCH;
 }
 
-// The entry DR0 breakpoint lives in the per-thread debug registers: clear it on every thread before the
-// VEH is removed, so a late shutdown cannot leave a dangling single-step behind.
+// Debug watchpoints (DR0/DR2/DR3) live in the per-thread debug registers: clear them on every thread
+// before the VEH is removed, so a late shutdown cannot leave a dangling single-step behind.
 static void DisarmEntryBreakpoint() noexcept {
-    if (!g_exeEntryArmed) return;
+    if (!g_entryWatchArmed) return;
     ThreadSet ts;
     if (!SuspendAll(ts)) return;
     for (HANDLE h : ts.h) {
         CONTEXT c{};
         c.ContextFlags = CONTEXT_ALL;
-        if (GetThreadContext(h, &c)) { c.Dr0 = 0; c.Dr7 = 0; SetThreadContext(h, &c); }
+        if (GetThreadContext(h, &c)) { c.Dr0 = 0; c.Dr2 = 0; c.Dr3 = 0; c.Dr7 = 0; SetThreadContext(h, &c); }
     }
-    g_exeEntryArmed = 0;
-    Log("entry breakpoint (DR0) disarmed\r\n");
+    g_entryWatchArmed = 0;
+    Log("entry watchpoints (DR0/DR2/DR3) disarmed\r\n");
 }
 
 static bool RestoreAll() noexcept {
