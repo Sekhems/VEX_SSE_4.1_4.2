@@ -4705,6 +4705,10 @@ static void ScanPageForTraps(HMODULE mod, const RUNTIME_FUNCTION* rf, size_t nrf
             static_cast<unsigned long>(pageRva), nCpuid, nXgetbv, nTz, nLz);
 }
 
+// Resolve the end of a module's mapped image WITHOUT trusting PE headers (defined below; forward
+// declaration so ScanPagesForTraps can use it before its definition appears).
+static uintptr_t ResolveImageRange(uintptr_t base) noexcept;
+
 // Walk the executable sections of `mod` page by page and trap-scan every page that has not been scanned
 // yet. With requireDecrypted=false every page is scanned (normal, non-packed modules - the original
 // whole-module behaviour). With requireDecrypted=true only pages that look like decrypted code are
