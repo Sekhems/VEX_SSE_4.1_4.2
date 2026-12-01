@@ -1,2 +1,0 @@
-RuntimeCompatJIT init: host SSE4.2=1
-direct syscall: NtProtectVirtualMemory syscall stub built (num=117)
