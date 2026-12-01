@@ -4833,14 +4833,18 @@ static uintptr_t ResolveImageRange(uintptr_t base) noexcept {
 // End of the image + the first page boundary after the entry page: the DR2/DR3 write watchpoints start
 // there and advance as the decryption stub writes .text pages.
 //
-// Entry is taken from the PE header if it looks valid; otherwise the module base is used as a
-// best-effort DR0 (if it is not the real entry, DR0 simply never fires and the write-watchpoints +
-// incremental scan carry the load).
+// Entry resolution order:
+//   1. PE header AddressOfEntryPoint (if the headers look valid);
+//   2. Scan the first 64 pages of the image for code - the entry stub is already decrypted (it is
+//      what loads the process), so the first code-looking page is the entry page. This works even when
+//      the PE headers AND section table are obfuscated (Denuvo-style packed exes).
+//   3. Fallback to the module base (DR0 simply never fires, write-watchpoints carry the load).
 static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t& entryOut) noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     if (!exe) { Log("entry watch range: GetModuleHandleW(nullptr) failed\r\n"); return false; }
     const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
-    uintptr_t entry = base;                                  // best-effort default: module base
+    uintptr_t entry = 0;
+    // 1. Try the PE header.
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
     if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
         auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
@@ -4851,6 +4855,22 @@ static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t
     }
     const uintptr_t end = ResolveImageRange(base);
     if (end <= base) { Log("entry watch range: no image region (base=%p)\r\n", reinterpret_cast<void*>(base)); return false; }
+    // 2. PE header invalid or gave no entry: scan the first 64 pages for code.
+    if (!entry) {
+        for (size_t pg = 0; pg < 64; ++pg) {
+            const uintptr_t pageAddr = base + pg * 0x1000;
+            if (pageAddr >= end) break;
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            if (LooksLikeCode(page, 0x1000)) {
+                entry = pageAddr;
+                Log("entry watch range: PE header obfuscated; scan found entry page at %p\r\n",
+                    reinterpret_cast<void*>(entry));
+                break;
+            }
+        }
+    }
+    // 3. Fallback: module base.
+    if (!entry) entry = base;
     entryOut = entry;
     watchEnd = end;
     watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
@@ -4878,12 +4898,66 @@ static void InstallEntryWatchpoints() noexcept {
     // EntryWatchRange resolves the entry (PE header if valid, else base) and the image range via
     // VirtualQuery - neither depends on the (possibly obfuscated) PE headers.
     if (!EntryWatchRange(watchAddr, watchEnd, entry)) { Log("entry watchpoint arm: no image range\r\n"); return; }
-    const uintptr_t p1 = watchAddr;                                   // trailing page
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+
+    // PASS 1: find the REAL entry point from the suspended main thread's RIP.
+    // The PE header is obfuscated, so entry=base is just a fallback. The real entry is the RIP of the
+    // thread that is suspended at the exe's entry point (the main thread, created with CREATE_SUSPENDED
+    // and not yet resumed when Initialize runs). If found, DR0 goes there instead of base.
+    uintptr_t realEntry = 0;
+    int threadsSeen = 0, exeRipThreads = 0;
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+                    ++threadsSeen;
+                    HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                           THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                    if (!th) { Log("entry watchpoint diag: tid=%lu OpenThread failed (err %lu)\r\n", te.th32ThreadID, GetLastError()); continue; }
+                    CONTEXT c{};
+                    c.ContextFlags = CONTEXT_ALL;
+                    DWORD prevSuspend = 0;
+                    if (!GetThreadContext(th, &c)) {
+                        prevSuspend = SuspendThread(th);
+                        if (prevSuspend == static_cast<DWORD>(-1) || !GetThreadContext(th, &c)) {
+                            if (prevSuspend != 0) ResumeThread(th);
+                            CloseHandle(th);
+                            Log("entry watchpoint diag: tid=%lu GetThreadContext failed\r\n", te.th32ThreadID);
+                            continue;
+                        }
+                    }
+                    CloseHandle(th);
+                    Log("entry watchpoint diag: tid=%lu rip=%p\r\n", te.th32ThreadID, reinterpret_cast<void*>(c.Rip));
+                    if (c.Rip >= base && c.Rip < watchEnd) {
+                        realEntry = static_cast<uintptr_t>(c.Rip);
+                        ++exeRipThreads;
+                    }
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+        }
+    }
+    Log("entry watchpoint diag: %d thread(s), %d with exe RIP, realEntry=%p\r\n",
+        threadsSeen, exeRipThreads, realEntry ? reinterpret_cast<void*>(realEntry) : nullptr);
+    // If a suspended thread has RIP inside the exe image, use it as the precise entry. Otherwise
+    // EntryWatchRange already resolved a best-effort entry (PE header or page-scan fallback).
+    if (realEntry) entry = realEntry;
+
+    // Set the watch window to start right after the entry page: the decryption stub decrypts the next
+    // .text page and writes it, so the write watchpoint fires immediately.
+    watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
+    if (watchAddr >= watchEnd) watchAddr = 0;
+    const uintptr_t p1 = watchAddr;                                   // trailing page (window start)
     const uintptr_t p2 = (p1 && p1 + 0x1000 < watchEnd) ? p1 + 0x1000 : 0;   // leading page
     uint32_t dr7 = 0x10001u;                                           // DR0: L0 + g0 (execute at entry)
     if (p1) dr7 |= 0x104u;                                            // DR2: L2 + RW2=write
     if (p2) dr7 |= 0x408u;                                            // DR3: L3 + RW3=write
-    const DWORD self = GetCurrentThreadId();
+
+    // PASS 2: arm all threads with DR0=entry, DR2/DR3=window.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) { Log("entry watchpoint arm: thread snapshot failed (err %lu)\r\n", GetLastError()); return; }
     int armedThreads = 0, seen = 0;
@@ -5183,7 +5257,12 @@ static void EarlyInstall() noexcept {
             g_watchAddr = wAddr;
             g_watchEnd = wEnd;
             InstallEntryWatchpoints();
-            if (!g_entryWatchArmed) InstallEntryTrap();   // DR arming failed: fall back to the 0xCC entry trap
+            // Always install the 0xCC entry trap too: DR-watchpoints are armed on the threads visible
+            // in the snapshot, but the suspended main thread (which will execute the entry) may not be
+            // among them. The 0xCC trap fires on ANY thread that reaches the entry, so it is the
+            // reliable trigger when the PE header is obfuscated and the main thread is not in the
+            // snapshot. DR-watchpoints remain a faster path when they do fire.
+            InstallEntryTrap();
             // The entry stub is already decrypted (it is running). Scan the decrypted pages NOW so any
             // CPUID in the already-decrypted entry code is trapped before the AVX2 check runs.
             try { ScanDecryptedPages(exe, 64); } catch (...) {}
