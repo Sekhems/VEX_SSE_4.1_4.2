@@ -3,12 +3,6 @@
 #define RUNTIMECOMPATJIT_EXPORTS
 #include "RuntimeCompatJIT.h"
 
-// Forward declaration: DirectVirtualProtect replaces VirtualProtect everywhere. The packer
-// detours both kernel32!VirtualProtect and ntdll!NtProtectVirtualMemory, so all VirtualProtect
-// calls crash through the detours trampoline. DirectVirtualProtect uses a hand-built syscall stub
-// that bypasses the hooked exports entirely. Defined later near the import-hook section.
-static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept;
-
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <intrin.h>
@@ -128,6 +122,105 @@ void Log(const char* fmt, ...) noexcept {
     DWORD w = 0;
     WriteFile(g_logFile, buf, static_cast<DWORD>(n), &w, nullptr);
 }
+
+// --- Direct NtProtectVirtualMemory syscall (bypasses packer detours on the export) ---
+// The packer detours both kernel32!VirtualProtect and ntdll!NtProtectVirtualMemory, so every
+// VirtualProtect call crashes through the detours trampoline. We parse the on-disk ntdll.dll
+// (unhooked) for the NtProtectVirtualMemory syscall number and build a direct syscall stub,
+// bypassing the hooked export entirely.
+static uint8_t* g_vpStub = nullptr;          // direct syscall stub: shuffle regs, mov eax,imm, syscall, ret
+typedef LONG (WINAPI* NtPV_t)(HANDLE, PVOID*, PULONG, ULONG, PULONG);
+static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
+    wchar_t sysDir[MAX_PATH];
+    if (!GetSystemDirectoryW(sysDir, MAX_PATH)) return false;
+    std::wstring path = std::wstring(sysDir) + L"\\ntdll.dll";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return false; }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz.QuadPart));
+    DWORD rd = 0;
+    if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) || rd != buf.size()) { CloseHandle(h); return false; }
+    CloseHandle(h);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew > 0x1000) return false;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    auto& expDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress || !expDir.Size) return false;
+    auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(buf.data() + expDir.VirtualAddress);
+    const uint32_t expStart = expDir.VirtualAddress, expEnd = expDir.VirtualAddress + expDir.Size;
+    auto* names = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfNames);
+    auto* funcs = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfFunctions);
+    auto* ords  = reinterpret_cast<const uint16_t*>(buf.data() + exp->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        const char* name = reinterpret_cast<const char*>(buf.data() + names[i]);
+        if (strcmp(name, "NtProtectVirtualMemory") != 0) continue;
+        uint32_t rva = funcs[ords[i]];
+        if (rva >= expStart && rva < expEnd) return false;   // forwarder export
+        // RVA -> file offset
+        uint32_t fo = 0;
+        auto* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
+            uint32_t sVirt = sec[s].VirtualAddress;
+            uint32_t sSize = std::max(sec[s].Misc.VirtualSize, sec[s].SizeOfRawData);
+            if (rva >= sVirt && rva < sVirt + sSize) { fo = sec[s].PointerToRawData + (rva - sVirt); break; }
+        }
+        if (!fo) return false;
+        const uint8_t* stub = buf.data() + fo;
+        // Stub is "mov eax, imm32; syscall" (B8 <imm32> 0F 05) or with "mov r10,rcx" prefix.
+        for (int off = 0; off < 16; ++off) {
+            if (stub[off] == 0xB8 && stub[off + 5] == 0x0F && stub[off + 6] == 0x05) {
+                syscallNum = *reinterpret_cast<const uint32_t*>(stub + off + 1);
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+static bool BuildVpSyscallStub() noexcept {
+    if (g_vpStub) return true;
+    uint32_t num = 0;
+    if (!FindNtPVSyscallNumber(num)) { Log("direct syscall: NtProtectVirtualMemory syscall number not found\r\n"); return false; }
+    g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!g_vpStub) return false;
+    auto* s = g_vpStub;
+    // mov r10, rcx       ; 4C 8B D1   (syscall arg1 = calling arg1)
+    // mov rcx, rdx       ; 48 8B CA   (syscall arg2 = calling arg2)
+    // mov rdx, r8        ; 41 8B D0   (syscall arg3 = calling arg3)
+    // mov r8, r9         ; 41 8B C1   (syscall arg4 = calling arg4)
+    // mov r9, [rsp+8]    ; 41 8B 4C 24 08  (syscall arg5 = calling arg5 on stack)
+    // mov eax, imm32     ; B8 <num>
+    // syscall            ; 0F 05
+    // ret                ; C3
+    s[0]=0x4C; s[1]=0x8B; s[2]=0xD1;
+    s[3]=0x48; s[4]=0x8B; s[5]=0xCA;
+    s[6]=0x41; s[7]=0x8B; s[8]=0xD0;
+    s[9]=0x41; s[10]=0x8B; s[11]=0xC1;
+    s[12]=0x41; s[13]=0x8B; s[14]=0x4C; s[15]=0x24; s[16]=0x08;
+    s[17]=0xB8;
+    *reinterpret_cast<uint32_t*>(s + 18) = num;
+    s[22]=0x0F; s[23]=0x05;
+    s[24]=0xC3;
+    FlushInstructionCache(GetCurrentProcess(), g_vpStub, 64);
+    Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu)\r\n", static_cast<unsigned long>(num));
+    return true;
+}
+// Direct VirtualProtect replacement - same signature, bypasses packer detours.
+static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
+    if (!g_vpStub) return FALSE;
+    PVOID base = lpAddr;
+    ULONG len = static_cast<ULONG>(dwSize);
+    ULONG newProt = flNewProtect;
+    ULONG oldProt = 0;
+    auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
+    LONG status = stub(GetCurrentProcess(), &base, &len, newProt, &oldProt);
+    if (status < 0) return FALSE;
+    if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
+    return TRUE;
+}
+
 
 void SetStatus(DWORD error, const char* message) noexcept {
     if (error != ERROR_SUCCESS && !g_quiet) Log("[err %lu] %s\r\n", static_cast<unsigned long>(error), message ? message : "");
@@ -5426,105 +5519,8 @@ typedef DWORD64 (WINAPI* GEXSF_t)(void);
 struct IatHook { ULONGLONG* thunk; ULONGLONG orig; ULONGLONG repl; };
 static std::vector<IatHook> g_iatHooks;
 static SRWLOCK g_iatLock = SRWLOCK_INIT;
-typedef LONG (WINAPI* NtPV_t)(HANDLE, PVOID*, PULONG, ULONG, PULONG);
 static uint8_t* g_ipfpAddr = nullptr;
 static uint8_t g_ipfpOrig[12]{};
-// --- Direct NtProtectVirtualMemory syscall (bypasses packer detours on the export) ---
-// The packer detours both kernel32!VirtualProtect and ntdll!NtProtectVirtualMemory, so every
-// VirtualProtect call crashes through the detours trampoline. We parse the on-disk ntdll.dll
-// (unhooked) for the NtProtectVirtualMemory syscall number and build a direct syscall stub,
-// bypassing the hooked export entirely.
-static uint8_t* g_vpStub = nullptr;          // direct syscall stub: shuffle regs, mov eax,imm, syscall, ret
-static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
-    wchar_t sysDir[MAX_PATH];
-    if (!GetSystemDirectoryW(sysDir, MAX_PATH)) return false;
-    std::wstring path = std::wstring(sysDir) + L"\\ntdll.dll";
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return false; }
-    std::vector<uint8_t> buf(static_cast<size_t>(sz.QuadPart));
-    DWORD rd = 0;
-    if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) || rd != buf.size()) { CloseHandle(h); return false; }
-    CloseHandle(h);
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf.data());
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew > 0x1000) return false;
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf.data() + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    auto& expDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (!expDir.VirtualAddress || !expDir.Size) return false;
-    auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(buf.data() + expDir.VirtualAddress);
-    const uint32_t expStart = expDir.VirtualAddress, expEnd = expDir.VirtualAddress + expDir.Size;
-    auto* names = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfNames);
-    auto* funcs = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfFunctions);
-    auto* ords  = reinterpret_cast<const uint16_t*>(buf.data() + exp->AddressOfNameOrdinals);
-    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
-        const char* name = reinterpret_cast<const char*>(buf.data() + names[i]);
-        if (strcmp(name, "NtProtectVirtualMemory") != 0) continue;
-        uint32_t rva = funcs[ords[i]];
-        if (rva >= expStart && rva < expEnd) return false;   // forwarder export
-        // RVA -> file offset
-        uint32_t fo = 0;
-        auto* sec = IMAGE_FIRST_SECTION(nt);
-        for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
-            uint32_t sVirt = sec[s].VirtualAddress;
-            uint32_t sSize = std::max(sec[s].Misc.VirtualSize, sec[s].SizeOfRawData);
-            if (rva >= sVirt && rva < sVirt + sSize) { fo = sec[s].PointerToRawData + (rva - sVirt); break; }
-        }
-        if (!fo) return false;
-        const uint8_t* stub = buf.data() + fo;
-        // Stub is "mov eax, imm32; syscall" (B8 <imm32> 0F 05) or with "mov r10,rcx" prefix.
-        for (int off = 0; off < 16; ++off) {
-            if (stub[off] == 0xB8 && stub[off + 5] == 0x0F && stub[off + 6] == 0x05) {
-                syscallNum = *reinterpret_cast<const uint32_t*>(stub + off + 1);
-                return true;
-            }
-        }
-        return false;
-    }
-    return false;
-}
-static bool BuildVpSyscallStub() noexcept {
-    if (g_vpStub) return true;
-    uint32_t num = 0;
-    if (!FindNtPVSyscallNumber(num)) { Log("direct syscall: NtProtectVirtualMemory syscall number not found\r\n"); return false; }
-    g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!g_vpStub) return false;
-    auto* s = g_vpStub;
-    // mov r10, rcx       ; 4C 8B D1   (syscall arg1 = calling arg1)
-    // mov rcx, rdx       ; 48 8B CA   (syscall arg2 = calling arg2)
-    // mov rdx, r8        ; 41 8B D0   (syscall arg3 = calling arg3)
-    // mov r8, r9         ; 41 8B C1   (syscall arg4 = calling arg4)
-    // mov r9, [rsp+8]    ; 41 8B 4C 24 08  (syscall arg5 = calling arg5 on stack)
-    // mov eax, imm32     ; B8 <num>
-    // syscall            ; 0F 05
-    // ret                ; C3
-    s[0]=0x4C; s[1]=0x8B; s[2]=0xD1;
-    s[3]=0x48; s[4]=0x8B; s[5]=0xCA;
-    s[6]=0x41; s[7]=0x8B; s[8]=0xD0;
-    s[9]=0x41; s[10]=0x8B; s[11]=0xC1;
-    s[12]=0x41; s[13]=0x8B; s[14]=0x4C; s[15]=0x24; s[16]=0x08;
-    s[17]=0xB8;
-    *reinterpret_cast<uint32_t*>(s + 18) = num;
-    s[22]=0x0F; s[23]=0x05;
-    s[24]=0xC3;
-    FlushInstructionCache(GetCurrentProcess(), g_vpStub, 64);
-    Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu)\r\n", static_cast<unsigned long>(num));
-    return true;
-}
-// Direct VirtualProtect replacement - same signature, bypasses packer detours.
-static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
-    if (!g_vpStub) return FALSE;
-    PVOID base = lpAddr;
-    ULONG len = static_cast<ULONG>(dwSize);
-    ULONG newProt = flNewProtect;
-    ULONG oldProt = 0;
-    auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
-    LONG status = stub(GetCurrentProcess(), &base, &len, newProt, &oldProt);
-    if (status < 0) return FALSE;
-    if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
-    return TRUE;
-}
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static IPFP_t g_realIpfp = nullptr;
 static GEXSF_t g_realGexsf = nullptr;
