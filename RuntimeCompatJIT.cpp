@@ -5002,8 +5002,7 @@ static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t
     // watchAddr to the first image page (base + 0x1000, skipping the PE header page).
     if (entry >= end || entry < base) {
         const uintptr_t entryRegionEnd = ResolveRegionAround(entry);
-        Log("entry watch range: entry outside image; entry region=%p..%p (watchpoints cover image region)
-",
+        Log("entry watch range: entry outside image; entry region=%p..%p (watchpoints cover image region)\r\n",
             reinterpret_cast<void*>(entry & ~static_cast<uintptr_t>(0xFFF)),
             reinterpret_cast<void*>(entryRegionEnd));
     }
