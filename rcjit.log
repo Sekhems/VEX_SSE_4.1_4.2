@@ -1,0 +1,65 @@
+RuntimeCompatJIT init: host SSE4.2=1
+hooked import IsProcessorFeaturePresent
+main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000249000 ldr=00007FFCBAFD08A0 listFlink=0000000000544690 entry=0000000000544690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000249000 ldr=00007FFCBAFD08A0 listFlink=0000000000544690 entry=0000000000544690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry watchpoint diag: tid=4596 rip=00007FFCBAEDFBC0
+entry watchpoint diag: tid=6316 rip=00007FFCBAF63314
+entry watchpoint diag: tid=4676 rip=00007FFCBAF63314
+entry watchpoint diag: tid=4748 rip=00007FFCBAF63314
+entry watchpoint diag: tid=6700 rip=00007FFCBAF615B4
+entry watchpoint diag: 5 thread(s), 0 with exe RIP, realEntry=0000000000000000
+entry watchpoint arm: tid=4596 rip=00007FFCBAEDFBC0 armed
+entry watchpoint arm: tid=6316 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=4676 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=4748 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=6700 rip=00007FFCBAF615B4 armed
+entry watchpoints armed: entry=000000015DE26000 watch=0000000140001000..0000000140002000 (5/5 thread(s))
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000249000 ldr=00007FFCBAFD08A0 listFlink=0000000000544690 entry=0000000000544690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry trap (0xCC) installed at 000000015DE26000
+inline hook: kernelbase!IsProcessorFeaturePresent
+entry scan: 257 decrypted page(s) trap-scanned
+entry watchpoint scan: page 0000000140001000 scanned, window advanced to 0000000140002000
+entry scan: 256 decrypted page(s) trap-scanned
+scan module amd_fidelityfx_loader_dx12.dll @ 00007FFCB2860000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module amd_ags_x64.dll @ 00007FFC97580000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module DSTORAGE.dll @ 00007FFC95970000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxell.dll @ 00007FFC804A0000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module GFSDK_Aftermath_Lib.x64.dll @ 00007FFC7A430000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess_fg.dll @ 00007FFC6D4C0000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module upc_r2_loader64.dll @ 00007FFC80350000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess.dll @ 00007FFC6EAB0000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module Steam64.dll @ 00007FFCAA900000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module voices38.dll @ 000000003B400000
+module voices38.dll looks packed; incremental scan armed
+scan module dbdata.dll @ 00007FFCA92E0000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
