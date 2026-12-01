@@ -217,13 +217,15 @@ static bool BuildVpSyscallStub() noexcept {
 }
 // Direct VirtualProtect replacement - same signature, bypasses packer detours.
 static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
-    if (!g_vpStub) return FALSE;
+    if (!g_vpStub) { Log("DirectVirtualProtect: stub not built\r\n"); return FALSE; }
+    Log("DirectVirtualProtect: addr=%p size=%zu prot=0x%lX\r\n", lpAddr, dwSize, static_cast<unsigned long>(flNewProtect));
     PVOID base = lpAddr;
     ULONG len = static_cast<ULONG>(dwSize);
     ULONG newProt = flNewProtect;
     ULONG oldProt = 0;
     auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
     LONG status = stub(GetCurrentProcess(), &base, &len, newProt, &oldProt);
+    Log("DirectVirtualProtect: syscall status=0x%08lX oldProt=0x%lX\r\n", static_cast<unsigned long>(status), static_cast<unsigned long>(oldProt));
     if (status < 0) return FALSE;
     if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
     return TRUE;
@@ -6457,7 +6459,9 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     rcjit::g_hostSse42 = IsProcessorFeaturePresent(PF_SSE4_2_INSTRUCTIONS_AVAILABLE) != FALSE;
     rcjit::Log("RuntimeCompatJIT init: host SSE4.2=%d\r\n", rcjit::g_hostSse42 ? 1 : 0);
     rcjit::BuildVpSyscallStub();                      // direct syscall stub (bypasses packer detours) - MUST be before InstallFmaHelper
+    rcjit::Log("init: syscall stub ready, continuing...\r\n");
 	{ int r[4]; __cpuid(r, 1); rcjit::g_hostClmul = ((r[2] >> 1) & 1) != 0; rcjit::g_hostAes = ((r[2] >> 25) & 1) != 0; }
+    rcjit::Log("init: cpuid done, before TlsAlloc\r\n");
     if (rcjit::g_tlsFast) {
         const DWORD idx = TlsAlloc();
         if (idx < 64) rcjit::g_tlsIdx = idx;                       // only the 64 TEB slots are addressable with a fixed gs: offset
@@ -6465,6 +6469,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     }
     if (HMODULE adv = LoadLibraryW(L"advapi32.dll"))
         rcjit::g_rtlGenRandom = reinterpret_cast<rcjit::RtlGenRandom_t>(GetProcAddress(adv, "SystemFunction036"));
+    rcjit::Log("init: before VirtualAlloc YMM shadow\r\n");
     rcjit::g_ymmShadowAllocation = VirtualAlloc(nullptr, rcjit::kRuntimeAllocationBytes,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!rcjit::g_ymmShadowAllocation) {
@@ -6481,6 +6486,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
         ReleaseSRWLockExclusive(&rcjit::g_lock);
         return FALSE;
     }
+    rcjit::Log("init: before InstallFmaHelper\r\n");
     if (!rcjit::g_emitter->InstallFmaHelper()) {
         delete rcjit::g_emitter; rcjit::g_emitter = nullptr;
         VirtualFree(rcjit::g_ymmShadowAllocation, 0, MEM_RELEASE);
@@ -6490,6 +6496,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
         return FALSE;
     }
 	    for (auto& sl : rcjit::g_slabs) rcjit::RegisterSlabUnwind(&sl);
+    rcjit::Log("init: before AddVectoredExceptionHandler\r\n");
     rcjit::g_veh = AddVectoredExceptionHandler(1, rcjit::VehHandler);
     if (!rcjit::g_veh) {
         delete rcjit::g_emitter; rcjit::g_emitter = nullptr;
