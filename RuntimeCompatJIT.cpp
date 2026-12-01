@@ -4908,6 +4908,40 @@ static uintptr_t ResolveImageRange(uintptr_t base) noexcept {
     return end;
 }
 
+// Resolve the full extent of the committed memory region containing `addr`, regardless of type
+// (MEM_IMAGE, MEM_PRIVATE, MEM_MAPPED). Packed exes may map the real entry stub + decrypted code
+// in a non-MEM_IMAGE region that ResolveImageRange cannot see. Walks VirtualQuery from addr both
+// forward and backward to find the boundaries of the contiguous committed region.
+static uintptr_t ResolveRegionAround(uintptr_t addr) noexcept {
+    // Forward: find the end of the region containing addr.
+    uintptr_t fwdEnd = addr + 0x1000;
+    uintptr_t cursor = addr & ~static_cast<uintptr_t>(0xFFF);
+    for (;;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) break;
+        if (mbi.State != MEM_COMMIT) break;
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd > fwdEnd) fwdEnd = regionEnd;
+        if (regionEnd > cursor) cursor = regionEnd;
+        else break;
+        if (cursor - addr > (64ull << 20)) break;            // safety cap: 64 MiB
+    }
+    // Backward: find the start of the region containing addr.
+    uintptr_t bwdStart = addr & ~static_cast<uintptr_t>(0xFFF);
+    cursor = bwdStart;
+    for (;;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) break;
+        if (mbi.State != MEM_COMMIT) break;
+        const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (regionStart < bwdStart) bwdStart = regionStart;
+        if (regionStart < cursor) cursor = regionStart;
+        else break;
+        if (addr - cursor > (64ull << 20)) break;            // safety cap: 64 MiB
+    }
+    return fwdEnd;   // return the end; the start is not needed for watchpoint ranges
+}
+
 // End of the image + the first page boundary after the entry page: the DR2/DR3 write watchpoints start
 // there and advance as the decryption stub writes .text pages.
 //
@@ -4961,11 +4995,22 @@ static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t
     if (!entry) entry = base;
     entryOut = entry;
     watchEnd = end;
+    // If the entry lies outside the MEM_IMAGE region (packed exe maps decrypted code in a
+    // separate MEM_PRIVATE/MEM_MAPPED region), extend watchEnd to cover the entry's region.
+    if (entry >= end || entry < base) {
+        const uintptr_t entryRegionEnd = ResolveRegionAround(entry);
+        if (entryRegionEnd > watchEnd) {
+            Log("entry watch range: entry outside image; entry region end=%p (extending watchEnd)\r\n",
+                reinterpret_cast<void*>(entryRegionEnd));
+            watchEnd = entryRegionEnd;
+        }
+    }
     watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
     if (watchAddr >= watchEnd) watchAddr = 0;
-    Log("entry watch range: base=%p entry=%p imageEnd=%p watch=%p\r\n",
+    Log("entry watch range: base=%p entry=%p imageEnd=%p watch=%p watchEnd=%p\r\n",
         reinterpret_cast<void*>(base), reinterpret_cast<void*>(entry),
-        reinterpret_cast<void*>(end), watchAddr ? reinterpret_cast<void*>(watchAddr) : nullptr);
+        reinterpret_cast<void*>(end), watchAddr ? reinterpret_cast<void*>(watchAddr) : nullptr,
+        reinterpret_cast<void*>(watchEnd));
     return true;
 }
 
@@ -5160,11 +5205,25 @@ static void ScanOnePage(uintptr_t pageAddr) noexcept {
             }
         }
         // Fallback: whole-image scan of this page. Bounds from ResolveImageRange (header-independent).
-        const uintptr_t imageEnd = ResolveImageRange(baseAddr);
-        if (pageAddr < baseAddr || pageAddr >= imageEnd) return;
+        // If the page is outside the MEM_IMAGE region (packed exe maps decrypted code in a separate
+        // MEM_PRIVATE/MEM_MAPPED region), resolve the region around the page and scan it anyway.
+        uintptr_t scanStart = baseAddr;
+        uintptr_t scanEnd = ResolveImageRange(baseAddr);
+        if (pageAddr < scanStart || pageAddr >= scanEnd) {
+            // Page is in a separate region (e.g. the real entry/decrypted code region).
+            // Resolve the region around the page and scan it directly.
+            const uintptr_t regionEnd = ResolveRegionAround(pageAddr);
+            const uintptr_t regionStart = pageAddr & ~static_cast<uintptr_t>(0xFFF);
+            if (!regionEnd || regionEnd <= regionStart) return;
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            // Use a synthetic RVA (pageAddr - regionStart) so ScanPageForTraps gets a nonzero offset.
+            const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
+            ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, regionEnd - pageAddr);
+            return;
+        }
         const DWORD pageRva = static_cast<DWORD>(pageAddr - baseAddr);
         const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
-        ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, imageEnd - pageAddr);
+        ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, scanEnd - pageAddr);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { }
 }
@@ -5194,7 +5253,41 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         Log("entry watchpoint scan: page %p scanned, window advanced to %p\r\n",
             reinterpret_cast<void*>(page), p ? reinterpret_cast<void*>(p) : nullptr);
     } else {
-        try { scanned = ScanDecryptedPages(GetModuleHandleW(nullptr), 256); } catch (...) {}
+        // The 0xCC trap at entry fired: the entry page is decrypted. Scan it and the surrounding
+        // entry region. The entry may live in a separate MEM_PRIVATE/MEM_MAPPED region (packed exe
+        // maps decrypted code outside the MEM_IMAGE image), so scan the entry region directly
+        // instead of relying on ScanDecryptedPages (which only covers the MEM_IMAGE range).
+        try {
+            HMODULE exe = GetModuleHandleW(nullptr);
+            const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(exe);
+            const uintptr_t imageEnd = ResolveImageRange(baseAddr);
+            const uintptr_t entryPage = page;
+            if (entryPage >= imageEnd || entryPage < baseAddr) {
+                // Entry is in a separate region: scan pages in the entry region directly.
+                const uintptr_t regionEnd = ResolveRegionAround(entryPage);
+                uintptr_t regionStart = entryPage & ~static_cast<uintptr_t>(0xFFF);
+                if (regionEnd > regionStart) {
+                    const uintptr_t nPages = (regionEnd - regionStart) / 0x1000;
+                    const size_t maxScan = std::min<size_t>(nPages, 256);
+                    for (size_t pg = 0; pg < maxScan; ++pg) {
+                        const uintptr_t pageAddr = regionStart + pg * 0x1000;
+                        const uint8_t* pgPtr = reinterpret_cast<const uint8_t*>(pageAddr);
+                        if (!LooksLikeCode(pgPtr, 0x1000)) continue;
+                        AcquireSRWLockExclusive(&g_trapLock);
+                        const bool done = g_scannedPages.count(pageAddr) != 0;
+                        if (!done) g_scannedPages.insert(pageAddr);
+                        ReleaseSRWLockExclusive(&g_trapLock);
+                        if (done) continue;
+                        // Decode-only: no .pdata for this region, so rf/nrf stay 0.
+                        const DWORD rva = static_cast<DWORD>(pageAddr - regionStart);
+                        ScanPageForTraps(exe, nullptr, 0, rva, pgPtr, 0x1000, regionEnd - pageAddr);
+                        ++scanned;
+                    }
+                }
+            }
+            // Also scan the standard image region (the packer stub's own code may contain traps).
+            scanned += ScanDecryptedPages(exe, 256);
+        } catch (...) {}
         if (g_prescan) InterlockedExchange(&g_prescanPending, 1);
         Log("entry scan: %zu decrypted page(s) trap-scanned\r\n", scanned);
     }
