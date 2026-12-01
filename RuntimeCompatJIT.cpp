@@ -6448,6 +6448,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     rcjit::LoadConfig();
     rcjit::g_hostSse42 = IsProcessorFeaturePresent(PF_SSE4_2_INSTRUCTIONS_AVAILABLE) != FALSE;
     rcjit::Log("RuntimeCompatJIT init: host SSE4.2=%d\r\n", rcjit::g_hostSse42 ? 1 : 0);
+    rcjit::BuildVpSyscallStub();                      // direct syscall stub (bypasses packer detours) - MUST be before InstallFmaHelper
 	{ int r[4]; __cpuid(r, 1); rcjit::g_hostClmul = ((r[2] >> 1) & 1) != 0; rcjit::g_hostAes = ((r[2] >> 25) & 1) != 0; }
     if (rcjit::g_tlsFast) {
         const DWORD idx = TlsAlloc();
@@ -6498,7 +6499,6 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     if (!rcjit::g_hotEvent) rcjit::g_hotEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     rcjit::EarlyInstall();                       // CPUID/XGETBV/TZCNT/LZCNT traps + import hooks
     if (rcjit::g_inlineHook) rcjit::InlineHookIpfp();
-    rcjit::BuildVpSyscallStub();                      // direct syscall stub (bypasses packer detours)
     if (rcjit::g_scanModules) rcjit::RegisterModuleNotifications();
     rcjit::g_worker = CreateThread(nullptr, 0, rcjit::WorkerMain, nullptr, 0, nullptr);
     return TRUE;
