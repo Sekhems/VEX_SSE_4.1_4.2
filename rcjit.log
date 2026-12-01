@@ -1,0 +1,35 @@
+RuntimeCompatJIT init: host SSE4.2=1
+hooked import IsProcessorFeaturePresent
+main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
+entry watchpoint arm: exe has no executable sections
+inline hook: kernelbase!IsProcessorFeaturePresent
+scan module voices38.dll @ 000000003B400000
+module voices38.dll looks packed; incremental scan armed
+scan module amd_ags_x64.dll @ 00007FFC950D0000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module amd_fidelityfx_loader_dx12.dll @ 00007FFCB2D00000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module DSTORAGE.dll @ 00007FFC80060000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module GFSDK_Aftermath_Lib.x64.dll @ 00007FFC7EAE0000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxell.dll @ 00007FFC7FFC0000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess_fg.dll @ 00007FFC6AF50000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess.dll @ 00007FFC6C540000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module upc_r2_loader64.dll @ 00007FFC75DF0000
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module Steam64.dll @ 00007FFCAA900000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module dbdata.dll @ 00007FFCA9340000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
