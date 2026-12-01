@@ -5250,21 +5250,18 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
     const uintptr_t page = triggerAddr & ~static_cast<uintptr_t>(0xFFF);
     if (page >= g_watchAddr && page < g_watchEnd && g_watchEnd) {
         // DR2/DR3 write watchpoint fired: the decryption stub just wrote a .text page.
-        // Scan a BATCH of pages (not just the triggered one) because the packer decrypts many
-        // pages between watchpoint fires - scanning only one page per fire loses the race.
-        const size_t kScanBatch = 48;
-        for (size_t b = 0; b < kScanBatch; ++b) {
-            const uintptr_t scanPage = g_watchAddr + b * 0x1000;
-            if (scanPage >= g_watchEnd) break;
-            try { ScanOnePage(scanPage); ++scanned; } catch (...) {}
-        }
-        // Advance the watchpoint window forward by the batch size to follow the decryption.
-        uintptr_t p = g_watchAddr + kScanBatch * 0x1000;
-        if (p >= g_watchEnd) p = 0;
-        g_watchAddr = p;
+        // Do a FULL image scan (256 pages) instead of a small batch: the packer decrypts many
+        // pages between watchpoint fires, and a small batch misses pages that were decrypted
+        // after the previous fire. Do NOT advance the watchpoint window - keep it on the same
+        // pages so every subsequent write to them triggers another full scan.
+        try {
+            HMODULE exe = GetModuleHandleW(nullptr);
+            scanned = ScanDecryptedPages(exe, 256);
+        } catch (...) {}
+        // Keep g_watchAddr unchanged so the watchpoint stays on the same pages.
         AdvanceEntryWatchpoints();
-        Log("entry watchpoint scan: %zu page(s) scanned from %p, window advanced to %p\r\n",
-            scanned, reinterpret_cast<void*>(page), p ? reinterpret_cast<void*>(p) : nullptr);
+        Log("entry watchpoint scan: %zu page(s) scanned from %p (full image scan, window kept)\r\n",
+            scanned, reinterpret_cast<void*>(page));
     } else {
         // The 0xCC trap at entry fired: the entry page is decrypted. Scan it and the surrounding
         // entry region. The entry may live in a separate MEM_PRIVATE/MEM_MAPPED region (packed exe
