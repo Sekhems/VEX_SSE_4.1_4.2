@@ -4809,6 +4809,32 @@ static size_t ScanDecryptedPages(HMODULE mod, size_t maxPages) noexcept {
     return ScanPagesForTraps(mod, true, maxPages, nCpuid, nXgetbv, nTz, nLz);
 }
 
+// Find the real entry point via the PEB's LDR module list. The loader sets each module's
+// LDR_DATA_TABLE_ENTRY.EntryPoint from the ORIGINAL on-disk PE header during process initialization,
+// BEFORE any packer stub has a chance to obfuscate the in-memory PE headers. So this field holds the
+// correct entry point even when the in-memory nt->OptionalHeader.AddressOfEntryPoint is garbage.
+// This is the most reliable source for packed/encrypted exes (Denuvo-style) with obfuscated headers.
+static uintptr_t FindEntryViaPEB() noexcept {
+    __try {
+        // PEB pointer is at gs:[0x60] on x64 Windows.
+        const uintptr_t peb = static_cast<uintptr_t>(__readgsqword(0x60));
+        if (!peb) return 0;
+        // PEB.Ldr is at offset 0x10 (pointer to PEB_LDR_DATA).
+        const uintptr_t ldr = peb + 0x10;
+        const uintptr_t ldrVal = *reinterpret_cast<const uintptr_t*>(ldr);
+        if (!ldrVal) return 0;
+        // PEB_LDR_DATA.InInitializationOrderModuleList is a LIST_ENTRY at offset 0x30.
+        // The Flink points to the InInitializationOrderLinks.Flink of the first entry (the main exe).
+        const uintptr_t listFlink = *reinterpret_cast<const uintptr_t*>(ldrVal + 0x30);
+        if (!listFlink) return 0;
+        // LDR_DATA_TABLE_ENTRY.InInitializationOrderLinks is at offset 0x20; EntryPoint at 0x38.
+        const uintptr_t firstEntry = listFlink - 0x20;
+        const uintptr_t ep = *reinterpret_cast<const uintptr_t*>(firstEntry + 0x38);
+        return ep;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
 // Resolve the end of a module's mapped image WITHOUT trusting PE headers: walk committed MEM_IMAGE
 // regions via VirtualQuery. Packed/encrypted exes (Denuvo-style) carry OBFUSCATED PE headers AND
 // section tables in memory - the packer's stub overwrites them after the loader mapped the image - so
@@ -4834,28 +4860,38 @@ static uintptr_t ResolveImageRange(uintptr_t base) noexcept {
 // there and advance as the decryption stub writes .text pages.
 //
 // Entry resolution order:
-//   1. PE header AddressOfEntryPoint (if the headers look valid);
-//   2. Scan the first 64 pages of the image for code - the entry stub is already decrypted (it is
-//      what loads the process), so the first code-looking page is the entry page. This works even when
-//      the PE headers AND section table are obfuscated (Denuvo-style packed exes).
-//   3. Fallback to the module base (DR0 simply never fires, write-watchpoints carry the load).
+//   1. PEB LDR module list (FindEntryViaPEB) - the loader's own record of the entry point, set from
+//      the original on-disk PE header BEFORE the packer obfuscates the in-memory headers. This is the
+//      most reliable source for packed exes with obfuscated headers.
+//   2. PE header AddressOfEntryPoint (if the headers look valid);
+//   3. Scan the first 64 pages of the image for code - the entry stub is already decrypted (it is
+//      what loads the process), so the first code-looking page is the entry page.
+//   4. Fallback to the module base (DR0 simply never fires, write-watchpoints carry the load).
 static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t& entryOut) noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     if (!exe) { Log("entry watch range: GetModuleHandleW(nullptr) failed\r\n"); return false; }
     const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
     uintptr_t entry = 0;
-    // 1. Try the PE header.
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
-    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
-        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
-        if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-            const uintptr_t ep = nt->OptionalHeader.AddressOfEntryPoint;
-            if (ep) entry = base + ep;
+    // 1. PEB LDR module list - most reliable for packed/obfuscated exes.
+    const uintptr_t pebEp = FindEntryViaPEB();
+    if (pebEp) {
+        Log("entry watch range: entry found via PEB LDR list at %p\r\n", reinterpret_cast<void*>(pebEp));
+        entry = pebEp;
+    }
+    // 2. PE header (only if PEB gave nothing).
+    if (!entry) {
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
+            auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+                const uintptr_t ep = nt->OptionalHeader.AddressOfEntryPoint;
+                if (ep) entry = base + ep;
+            }
         }
     }
     const uintptr_t end = ResolveImageRange(base);
     if (end <= base) { Log("entry watch range: no image region (base=%p)\r\n", reinterpret_cast<void*>(base)); return false; }
-    // 2. PE header invalid or gave no entry: scan the first 64 pages for code.
+    // 3. PEB and PE header both failed: scan the first 64 pages for code.
     if (!entry) {
         for (size_t pg = 0; pg < 64; ++pg) {
             const uintptr_t pageAddr = base + pg * 0x1000;
@@ -4869,7 +4905,7 @@ static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t
             }
         }
     }
-    // 3. Fallback: module base.
+    // 4. Fallback: module base.
     if (!entry) entry = base;
     entryOut = entry;
     watchEnd = end;
