@@ -4839,18 +4839,47 @@ static uintptr_t FindEntryViaPEB() {
         const uintptr_t ldr = peb + 0x18;
         const uintptr_t ldrVal = *reinterpret_cast<const uintptr_t*>(ldr);
         if (!ldrVal) { Log("PEB read: PEB.Ldr=0 (peb=%p)\r\n", reinterpret_cast<void*>(peb)); return 0; }
-        // PEB_LDR_DATA.InInitializationOrderModuleList is a LIST_ENTRY at offset 0x30.
-        // The Flink points to the InInitializationOrderLinks.Flink of the first entry (the main exe).
-        const uintptr_t listFlink = *reinterpret_cast<const uintptr_t*>(ldrVal + 0x30);
-        if (!listFlink) { Log("PEB read: InInitOrderModuleList.Flink=0 (ldr=%p)\r\n", reinterpret_cast<void*>(ldrVal)); return 0; }
-        // LDR_DATA_TABLE_ENTRY.InInitializationOrderLinks is at offset 0x20; EntryPoint at 0x38.
-        const uintptr_t firstEntry = listFlink - 0x20;
-        const uintptr_t ep = *reinterpret_cast<const uintptr_t*>(firstEntry + 0x38);
-        if (!ep) { Log("PEB read: first entry EntryPoint=0 (firstEntry=%p)\r\n", reinterpret_cast<void*>(firstEntry)); return 0; }
-        Log("PEB read: entry=%p (peb=%p ldr=%p listFlink=%p firstEntry=%p)\r\n",
-            reinterpret_cast<void*>(ep), reinterpret_cast<void*>(peb), reinterpret_cast<void*>(ldrVal),
-            reinterpret_cast<void*>(listFlink), reinterpret_cast<void*>(firstEntry));
-        return ep;
+
+        // Use InLoadOrderModuleList (offset 0x10 in PEB_LDR_DATA). The first entry is always the
+        // main executable. Walk up to 16 entries; for each, log DllBase + EntryPoint and return
+        // the first non-zero EntryPoint whose DllBase is in the executable address range
+        // (low address, < 0x7FF00000000 — DLLs load high).
+        const uintptr_t listFlink = *reinterpret_cast<const uintptr_t*>(ldrVal + 0x10);
+        if (!listFlink) { Log("PEB read: InLoadOrderModuleList.Flink=0 (ldr=%p)\r\n", reinterpret_cast<void*>(ldrVal)); return 0; }
+
+        // LDR_DATA_TABLE_ENTRY layout (x64):
+        //   +0x00 InLoadOrderLinks     (LIST_ENTRY: Flink at +0x00, Blink at +0x08)
+        //   +0x10 InMemoryOrderLinks
+        //   +0x20 InInitializationOrderLinks
+        //   +0x30 DllBase
+        //   +0x38 EntryPoint
+        //   +0x40 SizeOfImage
+        // listFlink points to the Flink of the first entry's InLoadOrderLinks.
+        // InLoadOrderLinks is at offset 0x00, so firstEntry = listFlink - 0x00 = listFlink.
+        // Wait — listFlink is the VALUE of the Flink field, which is the address of the NEXT
+        // entry's Flink. The first entry's Flink is at ldrVal+0x10 itself.
+        // So firstEntry = listFlink - 0x00 (Flink is at offset 0x00 of LDR_DATA_TABLE_ENTRY).
+
+        uintptr_t entry = listFlink;
+        for (int i = 0; i < 16; i++) {
+            const uintptr_t dllBase = *reinterpret_cast<const uintptr_t*>(entry + 0x30);
+            const uintptr_t ep = *reinterpret_cast<const uintptr_t*>(entry + 0x38);
+            Log("PEB read: [%d] dllBase=%p entryPoint=%p\r\n", i,
+                reinterpret_cast<void*>(dllBase), reinterpret_cast<void*>(ep));
+            // Main executables load at low addresses (< 0x7FF00000000). DLLs load at high addresses.
+            if (ep && dllBase && dllBase < 0x7FF00000000ull) {
+                Log("PEB read: entry=%p (peb=%p ldr=%p listFlink=%p entry=%p)\r\n",
+                    reinterpret_cast<void*>(ep), reinterpret_cast<void*>(peb), reinterpret_cast<void*>(ldrVal),
+                    reinterpret_cast<void*>(listFlink), reinterpret_cast<void*>(entry));
+                return ep;
+            }
+            // Move to next entry: Flink is at entry+0x00, points to next entry's InLoadOrderLinks.Flink.
+            const uintptr_t nextFlink = *reinterpret_cast<const uintptr_t*>(entry + 0x00);
+            if (!nextFlink || nextFlink == listFlink) break;  // back to head = end of list
+            entry = nextFlink;
+        }
+        Log("PEB read: no valid EntryPoint found in InLoadOrderModuleList\r\n");
+        return 0;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("PEB read: SEH exception caught (code=0x%08lX)\r\n", GetExceptionCode());
