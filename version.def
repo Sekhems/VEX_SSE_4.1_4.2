@@ -1,0 +1,19 @@
+LIBRARY version
+EXPORTS
+    GetFileVersionInfoA=Proxy_GetFileVersionInfoA
+    GetFileVersionInfoW=Proxy_GetFileVersionInfoW
+    GetFileVersionInfoExA=Proxy_GetFileVersionInfoExA
+    GetFileVersionInfoExW=Proxy_GetFileVersionInfoExW
+    GetFileVersionInfoSizeA=Proxy_GetFileVersionInfoSizeA
+    GetFileVersionInfoSizeW=Proxy_GetFileVersionInfoSizeW
+    GetFileVersionInfoSizeExA=Proxy_GetFileVersionInfoSizeExA
+    GetFileVersionInfoSizeExW=Proxy_GetFileVersionInfoSizeExW
+    GetFileVersionInfoByHandle=Proxy_GetFileVersionInfoByHandle
+    VerQueryValueA=Proxy_VerQueryValueA
+    VerQueryValueW=Proxy_VerQueryValueW
+    VerFindFileA=Proxy_VerFindFileA
+    VerFindFileW=Proxy_VerFindFileW
+    VerInstallFileA=Proxy_VerInstallFileA
+    VerInstallFileW=Proxy_VerInstallFileW
+    VerLanguageNameA=Proxy_VerLanguageNameA
+    VerLanguageNameW=Proxy_VerLanguageNameW
