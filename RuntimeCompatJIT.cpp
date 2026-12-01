@@ -5335,6 +5335,15 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         // This catches EVERY decrypted page, not just the 2 watched by DR2/DR3.
         if (!g_pageProtectionActive) {
             DisarmEntryBreakpoint();
+            // DisarmEntryBreakpoint clears DR0/DR2/DR3 on all OTHER threads (SuspendAll skips self).
+            // Clear the current (VEH) thread's debug registers too, so the stale entry watchpoints
+            // cannot fire on the old watch pages after we switch to page-protection mode.
+            CONTEXT selfCtx{};
+            selfCtx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(GetCurrentThread(), &selfCtx)) {
+                selfCtx.Dr0 = 0; selfCtx.Dr2 = 0; selfCtx.Dr3 = 0; selfCtx.Dr7 = 0;
+                SetThreadContext(GetCurrentThread(), &selfCtx);
+            }
             const size_t np = ProtectImageTextPages();
             g_pageProtectionActive = 1;
             Log("image .text pages protected as EXECUTE_READ: %zu page(s); write-AV catch armed\r\n", np);
