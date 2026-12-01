@@ -4995,17 +4995,21 @@ static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t
     if (!entry) entry = base;
     entryOut = entry;
     watchEnd = end;
-    // If the entry lies outside the MEM_IMAGE region (packed exe maps decrypted code in a
-    // separate MEM_PRIVATE/MEM_MAPPED region), extend watchEnd to cover the entry's region.
+    // The entry may live in a separate MEM_PRIVATE/MEM_MAPPED region (packed exe maps the entry
+    // stub outside the MEM_IMAGE image). The decryption stub writes decrypted .text pages into
+    // the MEM_IMAGE region, so the DR2/DR3 write watchpoints must cover the MEM_IMAGE range,
+    // NOT the entry region. If entry is outside the image, keep watchEnd = imageEnd and set
+    // watchAddr to the first image page (base + 0x1000, skipping the PE header page).
     if (entry >= end || entry < base) {
         const uintptr_t entryRegionEnd = ResolveRegionAround(entry);
-        if (entryRegionEnd > watchEnd) {
-            Log("entry watch range: entry outside image; entry region end=%p (extending watchEnd)\r\n",
-                reinterpret_cast<void*>(entryRegionEnd));
-            watchEnd = entryRegionEnd;
-        }
+        Log("entry watch range: entry outside image; entry region=%p..%p (watchpoints cover image region)
+",
+            reinterpret_cast<void*>(entry & ~static_cast<uintptr_t>(0xFFF)),
+            reinterpret_cast<void*>(entryRegionEnd));
     }
     watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
+    if (watchAddr >= watchEnd || !watchAddr)
+        watchAddr = base + 0x1000;  // cover MEM_IMAGE region where decryption writes .text
     if (watchAddr >= watchEnd) watchAddr = 0;
     Log("entry watch range: base=%p entry=%p imageEnd=%p watch=%p watchEnd=%p\r\n",
         reinterpret_cast<void*>(base), reinterpret_cast<void*>(entry),
