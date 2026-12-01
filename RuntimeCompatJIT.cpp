@@ -194,18 +194,19 @@ static bool BuildVpSyscallStub() noexcept {
     if (!g_vpStub) return false;
     auto* s = g_vpStub;
     // mov r10, rcx       ; 4C 8B D1   (syscall arg1 = calling arg1)
-    // mov rcx, rdx       ; 48 8B CA   (syscall arg2 = calling arg2)
-    // mov rdx, r8        ; 41 8B D0   (syscall arg3 = calling arg3)
-    // mov r8, r9         ; 41 8B C1   (syscall arg4 = calling arg4)
-    // mov r9, [rsp+8]    ; 41 8B 4C 24 08  (syscall arg5 = calling arg5 on stack)
+    // mov r10, rcx       ; 45 8B D1   (syscall arg1 = calling arg1) - 64-bit, REX.W=1, REX.R=1
+    // mov rcx, rdx       ; 41 8B CA   (syscall arg2 = calling arg2) - 64-bit, REX.W=1
+    // mov rdx, r8        ; 49 8B D0   (syscall arg3 = calling arg3) - 64-bit, REX.W=1, REX.B=1
+    // mov r8, r9         ; 4D 8B C1   (syscall arg4 = calling arg4) - 64-bit, REX.W=1, REX.R=1, REX.B=1
+    // mov r9, [rsp+8]    ; 45 8B 4C 24 08  (syscall arg5 = calling arg5 on stack) - 64-bit, REX.W=1, REX.R=1
     // mov eax, imm32     ; B8 <num>
     // syscall            ; 0F 05
     // ret                ; C3
-    s[0]=0x4C; s[1]=0x8B; s[2]=0xD1;
-    s[3]=0x48; s[4]=0x8B; s[5]=0xCA;
-    s[6]=0x41; s[7]=0x8B; s[8]=0xD0;
-    s[9]=0x41; s[10]=0x8B; s[11]=0xC1;
-    s[12]=0x41; s[13]=0x8B; s[14]=0x4C; s[15]=0x24; s[16]=0x08;
+    s[0]=0x45; s[1]=0x8B; s[2]=0xD1;
+    s[3]=0x41; s[4]=0x8B; s[5]=0xCA;
+    s[6]=0x49; s[7]=0x8B; s[8]=0xD0;
+    s[9]=0x4D; s[10]=0x8B; s[11]=0xC1;
+    s[12]=0x45; s[13]=0x8B; s[14]=0x4C; s[15]=0x24; s[16]=0x08;
     s[17]=0xB8;
     *reinterpret_cast<uint32_t*>(s + 18) = num;
     s[22]=0x0F; s[23]=0x05;
