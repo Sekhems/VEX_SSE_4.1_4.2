@@ -1,0 +1,38 @@
+[04:00:20.836] === RCJITInject start ===
+[04:00:20.836] Loading config: rcjit_inject.ini
+[04:00:20.836] DLL: F:\Assassins.Creed.Black.Flag.Resynced.Deluxe.Edition-InsaneRamZes\RuCoJIT.dll
+[04:00:20.836] Local export check (PE parse, no DllMain)...
+[04:00:20.836] Export RuntimeCompatJIT_Initialize found at RVA 0x27360.
+[04:00:20.836] Started PID 4540 suspended
+[04:00:21.342] LoadLibraryW OK, remote HMODULE=0x000000007F2F0000
+[04:00:21.344] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.394] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.394] Initialize attempt 1/10 failed, retrying...
+[04:00:21.451] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.453] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.453] Initialize attempt 2/10 failed, retrying...
+[04:00:21.515] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.515] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.515] Initialize attempt 3/10 failed, retrying...
+[04:00:21.578] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.578] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.578] Initialize attempt 4/10 failed, retrying...
+[04:00:21.642] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.642] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.642] Initialize attempt 5/10 failed, retrying...
+[04:00:21.706] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.706] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.706] Initialize attempt 6/10 failed, retrying...
+[04:00:21.770] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.770] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.770] Initialize attempt 7/10 failed, retrying...
+[04:00:21.833] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.833] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.833] Initialize attempt 8/10 failed, retrying...
+[04:00:21.897] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.897] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.897] Initialize attempt 9/10 failed, retrying...
+[04:00:21.961] Remote init at 00007FFC7F317360 (base=00007FFC7F2F0000 + rva=0x27360)
+[04:00:21.961] Remote RuntimeCompatJIT_Initialize returned 0
+[04:00:21.961] Initialize attempt 10/10 failed, retrying...
+[04:00:22.024] ERROR: RuntimeCompatJIT_Initialize failed in target after 10 attempts.
