@@ -1,0 +1,25 @@
+RuntimeCompatJIT init: host SSE4.2=1
+hooked import IsProcessorFeaturePresent
+main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
+entry watch range: PE header obfuscated; scan found entry page at 0000000140000000
+entry watch range: base=0000000140000000 entry=0000000140000000 imageEnd=0000000149036000 watch=0000000140001000
+entry watch range: PE header obfuscated; scan found entry page at 0000000140000000
+entry watch range: base=0000000140000000 entry=0000000140000000 imageEnd=0000000149036000 watch=0000000140001000
+entry watchpoint diag: tid=7328 rip=00007FFCBAEDFBC0
+entry watchpoint diag: tid=7296 rip=00007FFCBAF63314
+entry watchpoint diag: tid=4100 rip=00007FFCBAF63314
+entry watchpoint diag: tid=4604 rip=00007FFCBAF63314
+entry watchpoint diag: tid=2164 rip=00007FFCBAF615B4
+entry watchpoint diag: 5 thread(s), 0 with exe RIP, realEntry=0000000000000000
+entry watchpoint arm: tid=7328 rip=00007FFCBAEDFBC0 armed
+entry watchpoint arm: tid=7296 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=4100 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=4604 rip=00007FFCBAF63314 armed
+entry watchpoint arm: tid=2164 rip=00007FFCBAF615B4 armed
+entry watchpoints armed: entry=0000000140000000 watch=0000000140001000..0000000140002000 (5/5 thread(s))
+entry watch range: PE header obfuscated; scan found entry page at 0000000140000000
+entry watch range: base=0000000140000000 entry=0000000140000000 imageEnd=0000000149036000 watch=0000000140001000
+module scan: no exception directory (.pdata); using decode-only trap install
+entry scan: 256 decrypted page(s) trap-scanned
+entry trap (0xCC) installed at 0000000140000000
+inline hook: kernelbase!IsProcessorFeaturePresent
