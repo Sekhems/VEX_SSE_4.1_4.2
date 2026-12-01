@@ -3,6 +3,12 @@
 #define RUNTIMECOMPATJIT_EXPORTS
 #include "RuntimeCompatJIT.h"
 
+// Forward declaration: DirectVirtualProtect replaces VirtualProtect everywhere. The packer
+// detours both kernel32!VirtualProtect and ntdll!NtProtectVirtualMemory, so all VirtualProtect
+// calls crash through the detours trampoline. DirectVirtualProtect uses a hand-built syscall stub
+// that bypasses the hooked exports entirely. Defined later near the import-hook section.
+static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept;
+
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <intrin.h>
@@ -545,7 +551,7 @@ public:
         void* dst = reinterpret_cast<void*>(m_helperVA);
         std::memcpy(dst, FmaBlob(), kFmaBlobBytes);
         DWORD oldProtect{};
-        if (!VirtualProtect(dst, EMU_HELPER_BYTES, PAGE_EXECUTE_READ, &oldProtect)) {
+        if (!DirectVirtualProtect(dst, EMU_HELPER_BYTES, PAGE_EXECUTE_READ, &oldProtect)) {
             m_helperVA = 0;
             return false;
         }
@@ -4226,7 +4232,7 @@ static bool EnsureWritable(uintptr_t addr, size_t len) noexcept {
     for (uintptr_t pg = first; pg <= last; pg += 0x1000) {
         if (g_rwxPages.count(pg)) continue;
         DWORD old{};
-        if (!VirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &old)) return false;
+        if (!DirectVirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &old)) return false;
         try { g_rwxPages.insert(pg); } catch (...) {}
     }
     return true;
@@ -4517,13 +4523,13 @@ static bool InstallTrap(uintptr_t addr, uint8_t kind, const ZydisDecodedInstruct
     ReleaseSRWLockExclusive(&g_trapLock);
     auto* p = reinterpret_cast<uint8_t*>(addr);
     DWORD oldProt{};
-    if (!VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+    if (!DirectVirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
         AcquireSRWLockExclusive(&g_trapLock); g_traps.erase(addr); ReleaseSRWLockExclusive(&g_trapLock);
         return false;
     }
     *p = 0xCC;
     FlushInstructionCache(GetCurrentProcess(), p, 1);
-    DWORD ig{}; VirtualProtect(p, 1, oldProt, &ig);
+    DWORD ig{}; DirectVirtualProtect(p, 1, oldProt, &ig);
     return true;
 }
 
@@ -4538,10 +4544,10 @@ static bool RestoreTrapAt(uintptr_t addr) noexcept {
     ReleaseSRWLockExclusive(&g_trapLock);
     auto* p = reinterpret_cast<uint8_t*>(addr);
     DWORD oldProt{};
-    if (!VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+    if (!DirectVirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
     *p = origByte;
     FlushInstructionCache(GetCurrentProcess(), p, 1);
-    DWORD ig{}; VirtualProtect(p, 1, oldProt, &ig);
+    DWORD ig{}; DirectVirtualProtect(p, 1, oldProt, &ig);
     return true;
 }
 
@@ -4550,10 +4556,10 @@ static void RestoreTraps() noexcept {
     for (auto& kv : g_traps) {
         auto* p = reinterpret_cast<uint8_t*>(kv.first);
         DWORD oldProt{};
-        if (VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        if (DirectVirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
             *p = kv.second.origByte;
             FlushInstructionCache(GetCurrentProcess(), p, 1);
-            DWORD ig{}; VirtualProtect(p, 1, oldProt, &ig);
+            DWORD ig{}; DirectVirtualProtect(p, 1, oldProt, &ig);
         }
     }
     g_traps.clear();
@@ -5258,7 +5264,7 @@ static size_t ProtectImageTextPages() noexcept {
         if (mbi.Protect != PAGE_EXECUTE_READWRITE && mbi.Protect != PAGE_EXECUTE_READ) continue;
         if (mbi.Protect == PAGE_EXECUTE_READ) continue;   // already no-write
         DWORD old{};
-        if (VirtualProtect(reinterpret_cast<void*>(addr), 0x1000, PAGE_EXECUTE_READ, &old)) ++n;
+        if (DirectVirtualProtect(reinterpret_cast<void*>(addr), 0x1000, PAGE_EXECUTE_READ, &old)) ++n;
     }
     return n;
 }
@@ -5332,8 +5338,9 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         Log("entry scan: %zu decrypted page(s) trap-scanned\r\n", scanned);
         // The packer manages page protections itself (VirtualProtect RW -> write -> EXECUTE_READ),
         // so hardware/page-protection watchpoints do not catch decryption writes. Decryption catching
-        // is handled by the VirtualProtect inline hook (InlineHookVirtualProtect): when the packer
-        // calls VirtualProtect to make a page executable, the hook scans it before returning.
+        // relies on the worker thread's periodic ScanDecryptedPages sweep: the packer makes pages
+        // executable one at a time, and the worker scans executable MEM_IMAGE pages as they decrypt.
+        // (We cannot hook VirtualProtect/NtProtectVirtualMemory - the packer detours both exports.)
         DisarmEntryBreakpoint();
     }
     InterlockedExchange(&g_entryScanBusy, 0);
@@ -5422,10 +5429,102 @@ static SRWLOCK g_iatLock = SRWLOCK_INIT;
 typedef LONG (WINAPI* NtPV_t)(HANDLE, PVOID*, PULONG, ULONG, PULONG);
 static uint8_t* g_ipfpAddr = nullptr;
 static uint8_t g_ipfpOrig[12]{};
-static uint8_t* g_vpAddr = nullptr;          // ntdll!NtProtectVirtualMemory inline-hook target
-static uint8_t g_vpOrig[12]{};              // original prologue bytes of NtProtectVirtualMemory
-static uint8_t* g_vpTramp = nullptr;         // trampoline: original prologue + jmp back to NtProtectVirtualMemory+12
-static NtPV_t RealNtPV = nullptr;           // set by InlineHookVirtualProtect to the trampoline
+// --- Direct NtProtectVirtualMemory syscall (bypasses packer detours on the export) ---
+// The packer detours both kernel32!VirtualProtect and ntdll!NtProtectVirtualMemory, so every
+// VirtualProtect call crashes through the detours trampoline. We parse the on-disk ntdll.dll
+// (unhooked) for the NtProtectVirtualMemory syscall number and build a direct syscall stub,
+// bypassing the hooked export entirely.
+static uint8_t* g_vpStub = nullptr;          // direct syscall stub: shuffle regs, mov eax,imm, syscall, ret
+static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
+    wchar_t sysDir[MAX_PATH];
+    if (!GetSystemDirectoryW(sysDir, MAX_PATH)) return false;
+    std::wstring path = std::wstring(sysDir) + L"\\ntdll.dll";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return false; }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz.QuadPart));
+    DWORD rd = 0;
+    if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) || rd != buf.size()) { CloseHandle(h); return false; }
+    CloseHandle(h);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew > 0x1000) return false;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    auto& expDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress || !expDir.Size) return false;
+    auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(buf.data() + expDir.VirtualAddress);
+    const uint32_t expStart = expDir.VirtualAddress, expEnd = expDir.VirtualAddress + expDir.Size;
+    auto* names = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfNames);
+    auto* funcs = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfFunctions);
+    auto* ords  = reinterpret_cast<const uint16_t*>(buf.data() + exp->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        const char* name = reinterpret_cast<const char*>(buf.data() + names[i]);
+        if (strcmp(name, "NtProtectVirtualMemory") != 0) continue;
+        uint32_t rva = funcs[ords[i]];
+        if (rva >= expStart && rva < expEnd) return false;   // forwarder export
+        // RVA -> file offset
+        uint32_t fo = 0;
+        auto* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
+            uint32_t sVirt = sec[s].VirtualAddress;
+            uint32_t sSize = std::max(sec[s].Misc.VirtualSize, sec[s].SizeOfRawData);
+            if (rva >= sVirt && rva < sVirt + sSize) { fo = sec[s].PointerToRawData + (rva - sVirt); break; }
+        }
+        if (!fo) return false;
+        const uint8_t* stub = buf.data() + fo;
+        // Stub is "mov eax, imm32; syscall" (B8 <imm32> 0F 05) or with "mov r10,rcx" prefix.
+        for (int off = 0; off < 16; ++off) {
+            if (stub[off] == 0xB8 && stub[off + 5] == 0x0F && stub[off + 6] == 0x05) {
+                syscallNum = *reinterpret_cast<const uint32_t*>(stub + off + 1);
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+static bool BuildVpSyscallStub() noexcept {
+    if (g_vpStub) return true;
+    uint32_t num = 0;
+    if (!FindNtPVSyscallNumber(num)) { Log("direct syscall: NtProtectVirtualMemory syscall number not found\r\n"); return false; }
+    g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!g_vpStub) return false;
+    auto* s = g_vpStub;
+    // mov r10, rcx       ; 4C 8B D1   (syscall arg1 = calling arg1)
+    // mov rcx, rdx       ; 48 8B CA   (syscall arg2 = calling arg2)
+    // mov rdx, r8        ; 41 8B D0   (syscall arg3 = calling arg3)
+    // mov r8, r9         ; 41 8B C1   (syscall arg4 = calling arg4)
+    // mov r9, [rsp+8]    ; 41 8B 4C 24 08  (syscall arg5 = calling arg5 on stack)
+    // mov eax, imm32     ; B8 <num>
+    // syscall            ; 0F 05
+    // ret                ; C3
+    s[0]=0x4C; s[1]=0x8B; s[2]=0xD1;
+    s[3]=0x48; s[4]=0x8B; s[5]=0xCA;
+    s[6]=0x41; s[7]=0x8B; s[8]=0xD0;
+    s[9]=0x41; s[10]=0x8B; s[11]=0xC1;
+    s[12]=0x41; s[13]=0x8B; s[14]=0x4C; s[15]=0x24; s[16]=0x08;
+    s[17]=0xB8;
+    *reinterpret_cast<uint32_t*>(s + 18) = num;
+    s[22]=0x0F; s[23]=0x05;
+    s[24]=0xC3;
+    FlushInstructionCache(GetCurrentProcess(), g_vpStub, 64);
+    Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu)\r\n", static_cast<unsigned long>(num));
+    return true;
+}
+// Direct VirtualProtect replacement - same signature, bypasses packer detours.
+static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
+    if (!g_vpStub) return FALSE;
+    PVOID base = lpAddr;
+    ULONG len = static_cast<ULONG>(dwSize);
+    ULONG newProt = flNewProtect;
+    ULONG oldProt = 0;
+    auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
+    LONG status = stub(GetCurrentProcess(), &base, &len, newProt, &oldProt);
+    if (status < 0) return FALSE;
+    if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
+    return TRUE;
+}
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static IPFP_t g_realIpfp = nullptr;
 static GEXSF_t g_realGexsf = nullptr;
@@ -5462,13 +5561,13 @@ static void HookImports(HMODULE mod) noexcept {
             if (!repl) continue;
             DWORD oldProt{};
             if (thunk->u1.Function == reinterpret_cast<ULONGLONG>(repl)) continue;       // already hooked
-            if (VirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &oldProt)) {
+            if (DirectVirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &oldProt)) {
                 const ULONGLONG origFn = thunk->u1.Function;
                 thunk->u1.Function = reinterpret_cast<ULONGLONG>(repl);
                 AcquireSRWLockExclusive(&g_iatLock);
                 try { g_iatHooks.push_back(IatHook{ &thunk->u1.Function, origFn, reinterpret_cast<ULONGLONG>(repl) }); } catch (...) {}
                 ReleaseSRWLockExclusive(&g_iatLock);
-                DWORD ig{}; VirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), oldProt, &ig);
+                DWORD ig{}; DirectVirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), oldProt, &ig);
                 Log("hooked import %s\r\n", name->Name);
             }
         }
@@ -5751,89 +5850,21 @@ static void InlineHookIpfp() noexcept {
     if (!p) return;
     DWORD old{};
     if (g_ipfpAddr) return;                                  // already hooked
-    if (!VirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) return;
+    if (!DirectVirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) return;
     std::memcpy(g_ipfpOrig, p, sizeof(g_ipfpOrig)); g_ipfpAddr = p;
     uint8_t code[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };       // mov rax, imm64 ; jmp rax
     void* fn = reinterpret_cast<void*>(&Hook_IpfpInline);
     std::memcpy(code + 2, &fn, 8);
     std::memcpy(p, code, sizeof(code));
     FlushInstructionCache(GetCurrentProcess(), p, sizeof(code));
-    DWORD ig{}; VirtualProtect(p, 16, old, &ig);
+    DWORD ig{}; DirectVirtualProtect(p, 16, old, &ig);
     Log("inline hook: kernelbase!IsProcessorFeaturePresent\r\n");
 }
 
-// ntdll!NtProtectVirtualMemory inline hook: the packer manages page protections itself
-// (VirtualProtect RW -> write decrypted code -> VirtualProtect EXECUTE_READ). VirtualProtect
-// in kernel32 is just a wrapper that calls NtProtectVirtualMemory in ntdll. The packer hooks
-// the kernel32 wrapper with a detours-style trampoline (48 FF 25 = jmp [rip+...]), which
-// conflicts with a direct inline hook on kernel32!VirtualProtect. Hooking the ntdll底层
-// function avoids the conflict and still intercepts every protection change.
-// When the packer makes a page executable, this hook trap-scans it before returning, so every
-// decrypted page is scanned at the exact moment it becomes executable - before the game can
-// execute the CPUID/XGETBV/TZCNT/LZCNT checks in it.
-
-static LONG WINAPI Hook_NtProtectVirtualMemory(HANDLE hProc, PVOID* baseAddr, PULONG size,
-                                               ULONG newProt, PULONG oldProt) {
-    LONG result = RealNtPV(hProc, baseAddr, size, newProt, oldProt);
-    // Only scan when the page is being made executable (EXECUTE_READ or EXECUTE_READWRITE)
-    // and the address falls inside the exe image range.
-    if (result >= 0 && g_exeBase && (newProt == PAGE_EXECUTE_READ || newProt == PAGE_EXECUTE_READWRITE) && baseAddr && *baseAddr) {
-        const uintptr_t page = reinterpret_cast<uintptr_t>(*baseAddr) & ~static_cast<uintptr_t>(0xFFF);
-        if (page >= g_exeBase && page < g_exeBase + 0x10000000) {   // 256 MiB upper bound (image is ~147 MB)
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(*baseAddr, &mbi, sizeof(mbi)) >= sizeof(mbi) && mbi.Type == MEM_IMAGE) {
-                ScanOnePage(page);
-            }
-        }
-    }
-    return result;
-}
-static void InlineHookVirtualProtect() noexcept {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    auto* p = ntdll ? reinterpret_cast<uint8_t*>(GetProcAddress(ntdll, "NtProtectVirtualMemory")) : nullptr;
-    if (!p) return;
-    if (g_vpAddr) return;                                  // already hooked
-    // Get the original NtProtectVirtualMemory (not yet hooked). We must NOT use
-    // VirtualProtect here - kernel32!VirtualProtect is detoured by the packer and its
-    // trampoline crashes when called from our early-init context. Use NtProtectVirtualMemory
-    // directly (it is not yet hooked) for all page-protection changes in this function.
-    auto origNtPV = reinterpret_cast<NtPV_t>(GetProcAddress(ntdll, "NtProtectVirtualMemory"));
-    if (!origNtPV) return;
-    // Change the page to RW using the original NtProtectVirtualMemory.
-    PVOID base = p;
-    ULONG len = 16;
-    ULONG oldProt = 0;
-    if (origNtPV(GetCurrentProcess(), &base, &len, PAGE_EXECUTE_READWRITE, &oldProt) < 0) return;
-    std::memcpy(g_vpOrig, p, sizeof(g_vpOrig)); g_vpAddr = p;
-    // Build a trampoline: the saved 12 original bytes + jmp back to p+12.
-    g_vpTramp = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    auto* tr = g_vpTramp;
-    if (!tr) {
-        // Restore protection using the original function (NOT VirtualProtect).
-        PVOID b2 = p; ULONG l2 = 16; ULONG op2 = 0;
-        origNtPV(GetCurrentProcess(), &b2, &l2, oldProt, &op2);
-        return;
-    }
-    std::memcpy(tr, g_vpOrig, sizeof(g_vpOrig));            // original prologue
-    tr[12] = 0xE9;                                          // jmp rel32
-    const int32_t delta = static_cast<int32_t>(reinterpret_cast<uintptr_t>(p + 12) - reinterpret_cast<uintptr_t>(tr + 13));
-    std::memcpy(tr + 13, &delta, 4);
-    // Set RealNtPV BEFORE installing the hook patch (race-condition fix).
-    RealNtPV = reinterpret_cast<NtPV_t>(tr);
-    // Install the hook: mov rax, Hook_NtProtectVirtualMemory; jmp rax
-    uint8_t code[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };
-    void* fn = reinterpret_cast<void*>(&Hook_NtProtectVirtualMemory);
-    std::memcpy(code + 2, &fn, 8);
-    std::memcpy(p, code, sizeof(code));
-    FlushInstructionCache(GetCurrentProcess(), p, sizeof(code));
-    // Restore original protection using RealNtPV (trampoline -> original function).
-    // Do NOT use VirtualProtect here - it is detoured by the packer.
-    PVOID base2 = p;
-    ULONG len2 = 16;
-    ULONG ig2 = 0;
-    RealNtPV(GetCurrentProcess(), &base2, &len2, oldProt, &ig2);
-    Log("inline hook: ntdll!NtProtectVirtualMemory (decryption page scan on EXECUTE_READ)\r\n");
-}
+// NOTE: We do NOT hook NtProtectVirtualMemory. The packer detours both kernel32!VirtualProtect
+// and ntdll!NtProtectVirtualMemory via detours-style trampolines. Patching either export would
+// clobber the packer's trampoline and crash. Instead, we use a direct syscall stub (DirectVirtualProtect)
+// for ALL our own page-protection changes, bypassing the hooked exports entirely.
 
 // Undo every hook that points into this DLL (IAT entries, the kernelbase inline hook, the unhandled-exception filter):
 // after FreeLibrary they would call into unmapped memory.
@@ -5845,37 +5876,26 @@ static void UnhookAll() noexcept {
         if (!VirtualQuery(h.thunk, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) continue;
         if (*h.thunk != h.repl) continue;                      // somebody else re-hooked it: leave it alone
         DWORD old{};
-        if (VirtualProtect(h.thunk, sizeof(ULONGLONG), PAGE_READWRITE, &old)) {
+        if (DirectVirtualProtect(h.thunk, sizeof(ULONGLONG), PAGE_READWRITE, &old)) {
             *h.thunk = h.orig;
-            DWORD ig{}; VirtualProtect(h.thunk, sizeof(ULONGLONG), old, &ig);
+            DWORD ig{}; DirectVirtualProtect(h.thunk, sizeof(ULONGLONG), old, &ig);
         }
     }
     g_iatHooks.clear();
     ReleaseSRWLockExclusive(&g_iatLock);
     if (g_ipfpAddr) {
         DWORD old{};
-        if (VirtualProtect(g_ipfpAddr, 16, PAGE_EXECUTE_READWRITE, &old)) {
+        if (DirectVirtualProtect(g_ipfpAddr, 16, PAGE_EXECUTE_READWRITE, &old)) {
             std::memcpy(g_ipfpAddr, g_ipfpOrig, sizeof(g_ipfpOrig));
             FlushInstructionCache(GetCurrentProcess(), g_ipfpAddr, sizeof(g_ipfpOrig));
-            DWORD ig{}; VirtualProtect(g_ipfpAddr, 16, old, &ig);
+            DWORD ig{}; DirectVirtualProtect(g_ipfpAddr, 16, old, &ig);
         }
         g_ipfpAddr = nullptr;
     }
-    if (g_vpAddr) {
-        // Use RealNtPV (trampoline -> original NtProtectVirtualMemory) for cleanup,
-        // NOT VirtualProtect - kernel32!VirtualProtect is detoured by the packer.
-        if (RealNtPV) {
-            PVOID b = g_vpAddr; ULONG l = 16; ULONG oldProt = 0;
-            if (RealNtPV(GetCurrentProcess(), &b, &l, PAGE_EXECUTE_READWRITE, &oldProt) >= 0) {
-                std::memcpy(g_vpAddr, g_vpOrig, sizeof(g_vpOrig));
-                FlushInstructionCache(GetCurrentProcess(), g_vpAddr, sizeof(g_vpOrig));
-                PVOID b2 = g_vpAddr; ULONG l2 = 16; ULONG ig2 = 0;
-                RealNtPV(GetCurrentProcess(), &b2, &l2, oldProt, &ig2);
-            }
-        }
-        g_vpAddr = nullptr;
-        g_vpTramp = nullptr;
-        RealNtPV = nullptr;
+    if (g_vpStub) {
+        // Free the direct syscall stub (no hook to restore - we never patched any export).
+        VirtualFree(g_vpStub, 0, MEM_RELEASE);
+        g_vpStub = nullptr;
     }
     LPTOP_LEVEL_EXCEPTION_FILTER cur = SetUnhandledExceptionFilter(g_prevUef);
     if (cur && cur != CrashFilter) SetUnhandledExceptionFilter(cur);   // the game installed its own: keep it
@@ -6231,7 +6251,7 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
             if (pg) {
                 ScanOnePage(pg);
                 DWORD oldProt{};
-                VirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &oldProt);
+                DirectVirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &oldProt);
             }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -6275,7 +6295,7 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
                 if (VirtualQuery(reinterpret_cast<void*>(pg), &mbi, sizeof(mbi)) >= sizeof(mbi) &&
                     mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_EXECUTE_READ) {
                     DWORD oldProt{};
-                    if (VirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_READWRITE, &oldProt)) {
+                    if (DirectVirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_READWRITE, &oldProt)) {
                         ep->ContextRecord->Dr2 = static_cast<DWORD64>(pg);
                         ep->ContextRecord->Dr7 = (ep->ContextRecord->Dr7 & ~0x60010u) | 0x60010u;
                         g_pageWriteTrapPage = pg;
@@ -6369,10 +6389,10 @@ static bool RestoreAll() noexcept {
         if (IpInside(ts, kv.first, si.length)) { all = false; continue; }
         auto* site = reinterpret_cast<uint8_t*>(kv.first);
         DWORD oldProt{};
-        if (!VirtualProtect(site, si.length, PAGE_EXECUTE_READWRITE, &oldProt)) { all = false; continue; }
+        if (!DirectVirtualProtect(site, si.length, PAGE_EXECUTE_READWRITE, &oldProt)) { all = false; continue; }
         std::memcpy(site, si.orig, si.length);
         FlushInstructionCache(GetCurrentProcess(), site, si.length);
-        DWORD ig{}; VirtualProtect(site, si.length, oldProt, &ig);
+        DWORD ig{}; DirectVirtualProtect(site, si.length, oldProt, &ig);
         si.patched = 0;
     }
     return all;     // trampolines stay mapped (slabs are never freed): a thread may still be inside one
@@ -6482,7 +6502,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     if (!rcjit::g_hotEvent) rcjit::g_hotEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     rcjit::EarlyInstall();                       // CPUID/XGETBV/TZCNT/LZCNT traps + import hooks
     if (rcjit::g_inlineHook) rcjit::InlineHookIpfp();
-    if (rcjit::g_inlineHook) rcjit::InlineHookVirtualProtect();
+    rcjit::BuildVpSyscallStub();                      // direct syscall stub (bypasses packer detours)
     if (rcjit::g_scanModules) rcjit::RegisterModuleNotifications();
     rcjit::g_worker = CreateThread(nullptr, 0, rcjit::WorkerMain, nullptr, 0, nullptr);
     return TRUE;
