@@ -5792,19 +5792,33 @@ static void InlineHookVirtualProtect() noexcept {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     auto* p = ntdll ? reinterpret_cast<uint8_t*>(GetProcAddress(ntdll, "NtProtectVirtualMemory")) : nullptr;
     if (!p) return;
-    DWORD old{};
     if (g_vpAddr) return;                                  // already hooked
-    if (!VirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) return;
+    // Get the original NtProtectVirtualMemory (not yet hooked). We must NOT use
+    // VirtualProtect here - kernel32!VirtualProtect is detoured by the packer and its
+    // trampoline crashes when called from our early-init context. Use NtProtectVirtualMemory
+    // directly (it is not yet hooked) for all page-protection changes in this function.
+    auto origNtPV = reinterpret_cast<NtPV_t>(GetProcAddress(ntdll, "NtProtectVirtualMemory"));
+    if (!origNtPV) return;
+    // Change the page to RW using the original NtProtectVirtualMemory.
+    PVOID base = p;
+    ULONG len = 16;
+    ULONG oldProt = 0;
+    if (origNtPV(GetCurrentProcess(), &base, &len, PAGE_EXECUTE_READWRITE, &oldProt) < 0) return;
     std::memcpy(g_vpOrig, p, sizeof(g_vpOrig)); g_vpAddr = p;
     // Build a trampoline: the saved 12 original bytes + jmp back to p+12.
     g_vpTramp = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* tr = g_vpTramp;
-    if (!tr) { VirtualProtect(p, 16, old, &old); return; }
+    if (!tr) {
+        // Restore protection using the original function (NOT VirtualProtect).
+        PVOID b2 = p; ULONG l2 = 16; ULONG op2 = 0;
+        origNtPV(GetCurrentProcess(), &b2, &l2, oldProt, &op2);
+        return;
+    }
     std::memcpy(tr, g_vpOrig, sizeof(g_vpOrig));            // original prologue
     tr[12] = 0xE9;                                          // jmp rel32
     const int32_t delta = static_cast<int32_t>(reinterpret_cast<uintptr_t>(p + 12) - reinterpret_cast<uintptr_t>(tr + 13));
     std::memcpy(tr + 13, &delta, 4);
-    // Set RealNtPV BEFORE installing the hook patch (same race-condition fix as before).
+    // Set RealNtPV BEFORE installing the hook patch (race-condition fix).
     RealNtPV = reinterpret_cast<NtPV_t>(tr);
     // Install the hook: mov rax, Hook_NtProtectVirtualMemory; jmp rax
     uint8_t code[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };
@@ -5812,7 +5826,12 @@ static void InlineHookVirtualProtect() noexcept {
     std::memcpy(code + 2, &fn, 8);
     std::memcpy(p, code, sizeof(code));
     FlushInstructionCache(GetCurrentProcess(), p, sizeof(code));
-    DWORD ig{}; VirtualProtect(p, 16, old, &ig);
+    // Restore original protection using RealNtPV (trampoline -> original function).
+    // Do NOT use VirtualProtect here - it is detoured by the packer.
+    PVOID base2 = p;
+    ULONG len2 = 16;
+    ULONG ig2 = 0;
+    RealNtPV(GetCurrentProcess(), &base2, &len2, oldProt, &ig2);
     Log("inline hook: ntdll!NtProtectVirtualMemory (decryption page scan on EXECUTE_READ)\r\n");
 }
 
@@ -5843,11 +5862,16 @@ static void UnhookAll() noexcept {
         g_ipfpAddr = nullptr;
     }
     if (g_vpAddr) {
-        DWORD old{};
-        if (VirtualProtect(g_vpAddr, 16, PAGE_EXECUTE_READWRITE, &old)) {
-            std::memcpy(g_vpAddr, g_vpOrig, sizeof(g_vpOrig));
-            FlushInstructionCache(GetCurrentProcess(), g_vpAddr, sizeof(g_vpOrig));
-            DWORD ig{}; VirtualProtect(g_vpAddr, 16, old, &ig);
+        // Use RealNtPV (trampoline -> original NtProtectVirtualMemory) for cleanup,
+        // NOT VirtualProtect - kernel32!VirtualProtect is detoured by the packer.
+        if (RealNtPV) {
+            PVOID b = g_vpAddr; ULONG l = 16; ULONG oldProt = 0;
+            if (RealNtPV(GetCurrentProcess(), &b, &l, PAGE_EXECUTE_READWRITE, &oldProt) >= 0) {
+                std::memcpy(g_vpAddr, g_vpOrig, sizeof(g_vpOrig));
+                FlushInstructionCache(GetCurrentProcess(), g_vpAddr, sizeof(g_vpOrig));
+                PVOID b2 = g_vpAddr; ULONG l2 = 16; ULONG ig2 = 0;
+                RealNtPV(GetCurrentProcess(), &b2, &l2, oldProt, &ig2);
+            }
         }
         g_vpAddr = nullptr;
         g_vpTramp = nullptr;
