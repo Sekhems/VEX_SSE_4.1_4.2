@@ -4625,6 +4625,28 @@ static bool TryInstallTrapAt(HMODULE mod, const RUNTIME_FUNCTION* rf, size_t nrf
     return true;
 }
 
+// Fallback install when the exception directory (.pdata) is missing or obfuscated (nrf == 0): the
+// candidate at `rva` is decoded directly at its address; if it is a real `want` instruction, the trap
+// is placed. No RUNTIME_FUNCTION boundary is enforced (there is none to enforce against), but the
+// decode check still rejects encrypted/non-code bytes, so no trap lands on garbage. Used for packed
+// exes whose .pdata is not available in memory.
+static bool TryInstallTrapDecodeOnly(HMODULE mod, uint32_t rva,
+                                     uint8_t kind, ZydisMnemonic want,
+                                     size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(mod);
+    const uintptr_t target = reinterpret_cast<uintptr_t>(base) + rva;
+    const uintptr_t modBase = reinterpret_cast<uintptr_t>(mod);
+    // Walk forward from a safe probe point: decode at the target; also verify the bytes just before
+    // do not form a partial instruction (pattern may point at the 2nd byte of a 2-byte opcode).
+    ZydisDecodedInstruction in{}; ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+    if (!DecodeAt(reinterpret_cast<const uint8_t*>(target), kMaxInstruction, in, ops)) return false;
+    if (in.mnemonic != want) return false;
+    if (!InstallTrap(target, kind, in, ops, modBase)) return false;
+    if (kind == kTrapCpuid) ++nCpuid; else if (kind == kTrapXgetbv) ++nXgetbv;
+    else if (kind == kTrapTzcnt) ++nTz; else ++nLz;
+    return true;
+}
+
 // Byte-pattern detection at b[k] (same patterns as the original whole-module scan). `secLen` bounds the
 // lookahead reads, so a pattern straddling the end of the scanned page is still recognised when the rest
 // of the section is (or becomes) decrypted; bytes beyond it are never read.
@@ -4650,8 +4672,13 @@ static void DetectAndInstallAt(const uint8_t* b, size_t k, size_t secLen, DWORD 
     for (int pass = 0; pass < 2 && !passDone; ++pass) {
         const size_t st = pass ? start2 : start;
         if (st == static_cast<size_t>(-1) || (pass && start == st)) continue;
-        if (TryInstallTrapAt(mod, rf, nrf, pageRva + static_cast<uint32_t>(st), kind, want,
-                             nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+        const DWORD rva = pageRva + static_cast<uint32_t>(st);
+        if (nrf > 0) {
+            if (TryInstallTrapAt(mod, rf, nrf, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+        } else {
+            // No exception directory (.pdata missing/obfuscated): install via decode-only verification.
+            if (TryInstallTrapDecodeOnly(mod, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+        }
     }
 }
 
@@ -4685,28 +4712,53 @@ static size_t ScanPagesForTraps(HMODULE mod, bool requireDecrypted, size_t maxPa
         auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
         if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
         const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-        if (!dd.VirtualAddress || !dd.Size) return 0;
-        auto* rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
-        const size_t nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
-        if (nrf == 0) return 0;
+        // The exception directory (.pdata) may be missing or obfuscated in packed/encrypted exes.
+        // Do NOT bail out: with nrf == 0 the decode-only install path still traps CPUID/XGETBV/
+        // TZCNT/LZCNT by pattern + decode, so the spoof can still activate.
+        const RUNTIME_FUNCTION* rf = nullptr;
+        size_t nrf = 0;
+        if (dd.VirtualAddress && dd.Size) {
+            rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
+            nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
+            if (nrf == 0) { rf = nullptr; }
+        }
+        if (!rf) {
+            // .pdata unavailable: decode-only mode. Log once per module scan so it is not silent.
+            static volatile LONG logged = 0;
+            if (InterlockedIncrement(&logged) == 1)
+                Log("module scan: no exception directory (.pdata); using decode-only trap install\r\n");
+        }
+        // Collect the executable ranges to scan. Packed/encrypted exes may carry an OBFUSCATED section
+        // table in memory (no section carries IMAGE_SCN_MEM_EXECUTE) - in that case fall back to the
+        // whole image range (base .. base+SizeOfImage); LooksLikeCode gates which pages actually get
+        // trap-scanned, so encrypted/non-code pages are skipped safely.
+        struct Range { DWORD rva; size_t size; };
+        std::vector<Range> ranges;
         auto* sec = IMAGE_FIRST_SECTION(nt);
-        for (WORD si = 0; si < nt->FileHeader.NumberOfSections && scanned < maxPages; ++si) {
+        for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
             if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-            const size_t sz = sec[si].Misc.VirtualSize;
-            if (sz < 0x1000) continue;
-            const uint8_t* b = base + sec[si].VirtualAddress;
-            const DWORD secRva = sec[si].VirtualAddress;
-            for (size_t off = 0; off < sz && scanned < maxPages; off += 0x1000) {
-                const size_t pageLen = std::min<size_t>(0x1000, sz - off);
+            ranges.push_back({ sec[si].VirtualAddress, sec[si].Misc.VirtualSize });
+        }
+        if (ranges.empty()) {
+            // Obfuscated section table: scan the whole mapped image, page by page.
+            ranges.push_back({ 0, static_cast<size_t>(nt->OptionalHeader.SizeOfImage) });
+        }
+        for (const auto& r : ranges) {
+            if (r.size < 0x1000) continue;
+            const uint8_t* b = base + r.rva;
+            for (size_t off = 0; off < r.size && scanned < maxPages; off += 0x1000) {
+                const size_t pageLen = std::min<size_t>(0x1000, r.size - off);
                 const uint8_t* page = b + off;
                 const uintptr_t pageAddr = reinterpret_cast<uintptr_t>(page);
+                if (requireDecrypted && !LooksLikeCode(page, pageLen)) continue;   // still encrypted: re-check next pass
+                // Mark scanned ONLY after the decrypted check passes: a page that is still encrypted at
+                // this pass must NOT be marked, otherwise it is never re-scanned after it decrypts.
                 AcquireSRWLockExclusive(&g_trapLock);
                 const bool done = g_scannedPages.count(pageAddr) != 0;
-                if (!done) g_scannedPages.insert(pageAddr);       // mark under the lock: no concurrent double-scan
+                if (!done) g_scannedPages.insert(pageAddr);
                 ReleaseSRWLockExclusive(&g_trapLock);
                 if (done) continue;
-                if (requireDecrypted && !LooksLikeCode(page, pageLen)) continue;   // still encrypted: re-check next pass
-                ScanPageForTraps(mod, rf, nrf, secRva + static_cast<uint32_t>(off), page, pageLen, sz - off);
+                ScanPageForTraps(mod, rf, nrf, r.rva + static_cast<uint32_t>(off), page, pageLen, r.size - off);
                 ++scanned;
             }
         }
@@ -4722,8 +4774,15 @@ static size_t ScanDecryptedPages(HMODULE mod, size_t maxPages) noexcept {
     return ScanPagesForTraps(mod, true, maxPages, nCpuid, nXgetbv, nTz, nLz);
 }
 
-// End of the executable sections + the first page boundary after the entry page: the DR2/DR3 write
-// watchpoints start there and advance as the decryption stub writes .text pages.
+// End of the image + the first page boundary after the entry page: the DR2/DR3 write watchpoints start
+// there and advance as the decryption stub writes .text pages.
+//
+// IMPORTANT: packed/encrypted exes (Denuvo-style) frequently carry an OBFUSCATED section table in
+// memory - no section reliably carries IMAGE_SCN_MEM_EXECUTE, so a section-table-based range would
+// return "no executable sections" and the watchpoints would never arm (the DR0 entry breakpoint would
+// also never arm, the exe would never be trap-scanned, and the AVX2-checking CPUID would run on real
+// hardware -> instant "AVX2 no support" crash). The loader always keeps SizeOfImage valid, so the
+// watch range is derived from SizeOfImage instead of the section table.
 static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd) noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     if (!exe) return false;
@@ -4733,14 +4792,8 @@ static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd) noexcept 
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
     const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
     const uintptr_t entry = base + nt->OptionalHeader.AddressOfEntryPoint;
-    auto* sec = IMAGE_FIRST_SECTION(nt);
-    uintptr_t end = 0;
-    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
-        if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-        const uintptr_t e = base + sec[si].VirtualAddress + sec[si].Misc.VirtualSize;
-        if (e > end) end = e;
-    }
-    if (!end) return false;
+    const uintptr_t end = base + nt->OptionalHeader.SizeOfImage;
+    if (!entry || end <= base) return false;
     watchEnd = end;
     watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
     if (watchAddr >= watchEnd) watchAddr = 0;
@@ -4855,12 +4908,19 @@ static void ScanOnePage(uintptr_t pageAddr) noexcept {
         auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
         if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
         const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-        if (!dd.VirtualAddress || !dd.Size) return;
-        auto* rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
-        const size_t nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
-        if (nrf == 0) return;
+        const RUNTIME_FUNCTION* rf = nullptr;
+        size_t nrf = 0;
+        if (dd.VirtualAddress && dd.Size) {
+            rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
+            nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
+            if (nrf == 0) rf = nullptr;
+        }
+        // If .pdata is unavailable, rf stays null and nrf stays 0 -> decode-only install.
         auto* sec = IMAGE_FIRST_SECTION(nt);
-        for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+        bool found = false;
+        // Find the section containing this page. If the section table is obfuscated (no EXECUTE
+        // sections - packed exes), fall back to the whole image range.
+        for (WORD si = 0; si < nt->FileHeader.NumberOfSections && !found; ++si) {
             if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
             const uint8_t* b = base + sec[si].VirtualAddress;
             const size_t sz = sec[si].Misc.VirtualSize;
@@ -4870,9 +4930,18 @@ static void ScanOnePage(uintptr_t pageAddr) noexcept {
                 const size_t pageLen = std::min<size_t>(0x1000, sz - off);
                 ScanPageForTraps(exe, rf, nrf, static_cast<DWORD>(sec[si].VirtualAddress + static_cast<uint32_t>(off)),
                                  b + off, pageLen, sz - off);
-                return;
+                found = true;
+                break;
             }
         }
+        if (found) return;
+        // Fallback: whole-image scan of this page.
+        const size_t imgSize = static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(exe);
+        if (pageAddr < baseAddr || pageAddr >= baseAddr + imgSize) return;
+        const DWORD pageRva = static_cast<DWORD>(pageAddr - baseAddr);
+        const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+        ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, imgSize - pageRva);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { }
 }

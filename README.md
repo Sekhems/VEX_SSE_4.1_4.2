@@ -94,6 +94,7 @@ emu: total=... sess=...
 | `entry watchpoint scan: page 0x... scanned, window advanced to 0x...` | Write-watchpoint сработал на странице .text, страница протраплена, окно наблюдения сдвинуто вперёд | Хороший признак: подмена CPUID активна именно на расшифровываемой странице, до её выполнения |
 | `entry breakpoint (DR0) armed at 0x...` | (устаревшая строка ранних версий) На входную точку exe установлен debug-регистровый брейкпоинт | Уступает место `entry watchpoints armed` — см. выше |
 | `entry scan: N decrypted page(s) trap-scanned` | Брейкпоинт входа (DR0) или 0xCC-трап входа сработал, N страниц уже расшифрованных протраплено | Хороший признак: перехваты CPUID уже стоят на стартовом коде |
+| `module scan: no exception directory (.pdata); using decode-only trap install` | У модуля нет/обфусцирована таблица исключений (.pdata) - типично для упакованных exe | Поддерживается: перехваты ставятся по decode-only проверке (разбор инструкции на месте), без проверки границ RUNTIME_FUNCTION. Подмена CPUID активна нормально |
 | `trap scan page RVA 0x...: cpuid=...` | На расшифрованной странице найдены и установлены перехваты CPUID/XGETBV/TZCNT/LZCNT | Хороший признак: подмена CPUID активна в этой области кода |
 | `CRASH code=0x... rip=...` | Сбой. Далее указано, где: в трансляторе (`inside TRANSLATED code`) или в коде игры | Пришлите лог целиком |
 | `AV inside translated code` | Нарушение доступа в переведённом коде | Пришлите лог целиком |
