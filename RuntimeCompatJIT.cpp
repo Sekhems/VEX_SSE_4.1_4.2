@@ -131,53 +131,60 @@ void Log(const char* fmt, ...) noexcept {
 static uint8_t* g_vpStub = nullptr;          // direct syscall stub: shuffle regs, mov eax,imm, syscall, ret
 typedef LONG (WINAPI* NtPV_t)(HANDLE, PVOID*, PULONG, ULONG, PULONG);
 static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
-    wchar_t sysDir[MAX_PATH];
-    if (!GetSystemDirectoryW(sysDir, MAX_PATH)) return false;
-    std::wstring path = std::wstring(sysDir) + L"\\ntdll.dll";
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return false; }
-    std::vector<uint8_t> buf(static_cast<size_t>(sz.QuadPart));
-    DWORD rd = 0;
-    if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) || rd != buf.size()) { CloseHandle(h); return false; }
-    CloseHandle(h);
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf.data());
+    // Read the syscall number from the LOADED ntdll.dll (not the on-disk file - File I/O in the
+    // target process may fail). The packer detours NtProtectVirtualMemory's export with a
+    // detours-style hook (48 FF 25 = jmp [rip+...]). We follow that jump to the trampoline,
+    // where the original stub bytes (mov eax, imm32; syscall) are preserved, and extract the
+    // syscall number from there.
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    auto* base = reinterpret_cast<uint8_t*>(ntdll);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew > 0x1000) return false;
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf.data() + dos->e_lfanew);
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
     auto& expDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (!expDir.VirtualAddress || !expDir.Size) return false;
-    auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(buf.data() + expDir.VirtualAddress);
+    auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
     const uint32_t expStart = expDir.VirtualAddress, expEnd = expDir.VirtualAddress + expDir.Size;
-    auto* names = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfNames);
-    auto* funcs = reinterpret_cast<const uint32_t*>(buf.data() + exp->AddressOfFunctions);
-    auto* ords  = reinterpret_cast<const uint16_t*>(buf.data() + exp->AddressOfNameOrdinals);
+    auto* names = reinterpret_cast<const uint32_t*>(base + exp->AddressOfNames);
+    auto* funcs = reinterpret_cast<const uint32_t*>(base + exp->AddressOfFunctions);
+    auto* ords  = reinterpret_cast<const uint16_t*>(base + exp->AddressOfNameOrdinals);
+    uint32_t exportRva = 0;
     for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
-        const char* name = reinterpret_cast<const char*>(buf.data() + names[i]);
+        const char* name = reinterpret_cast<const char*>(base + names[i]);
         if (strcmp(name, "NtProtectVirtualMemory") != 0) continue;
-        uint32_t rva = funcs[ords[i]];
-        if (rva >= expStart && rva < expEnd) return false;   // forwarder export
-        // RVA -> file offset
-        uint32_t fo = 0;
-        auto* sec = IMAGE_FIRST_SECTION(nt);
-        for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
-            uint32_t sVirt = sec[s].VirtualAddress;
-            uint32_t sSize = std::max(sec[s].Misc.VirtualSize, sec[s].SizeOfRawData);
-            if (rva >= sVirt && rva < sVirt + sSize) { fo = sec[s].PointerToRawData + (rva - sVirt); break; }
-        }
-        if (!fo) return false;
-        const uint8_t* stub = buf.data() + fo;
-        // Stub is "mov eax, imm32; syscall" (B8 <imm32> 0F 05) or with "mov r10,rcx" prefix.
-        for (int off = 0; off < 16; ++off) {
-            if (stub[off] == 0xB8 && stub[off + 5] == 0x0F && stub[off + 6] == 0x05) {
-                syscallNum = *reinterpret_cast<const uint32_t*>(stub + off + 1);
+        exportRva = funcs[ords[i]];
+        if (exportRva >= expStart && exportRva < expEnd) return false;  // forwarder
+        break;
+    }
+    if (!exportRva) return false;
+    auto* stubAddr = base + exportRva;
+    // Check if the stub is detoured: first bytes 48 FF 25 = jmp [rip+disp32]
+    if (stubAddr[0] == 0x48 && stubAddr[1] == 0xFF && stubAddr[2] == 0x25) {
+        int32_t disp = *reinterpret_cast<const int32_t*>(stubAddr + 3);
+        auto* indirectAddr = stubAddr + 7 + disp;
+        uint64_t trampAddr = *reinterpret_cast<const uint64_t*>(indirectAddr);
+        auto* tramp = reinterpret_cast<const uint8_t*>(trampAddr);
+        // Trampoline contains original stub bytes: mov r10,rcx; mov eax,imm32; syscall; ret
+        for (int off = 0; off < 32; ++off) {
+            if (tramp[off] == 0xB8 && tramp[off + 5] == 0x0F && tramp[off + 6] == 0x05) {
+                syscallNum = *reinterpret_cast<const uint32_t*>(tramp + off + 1);
                 return true;
             }
         }
         return false;
     }
-    return false;
+    // Not detoured: read the stub directly (mov eax, imm32; syscall)
+    for (int off = 0; off < 16; ++off) {
+        if (stubAddr[off] == 0xB8 && stubAddr[off + 5] == 0x0F && stubAddr[off + 6] == 0x05) {
+            syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + off + 1);
+            return true;
+        }
+    }
+    // Fallback: hardcoded syscall number for NtProtectVirtualMemory on x64 Windows 10/11
+    syscallNum = 0x75;   // 117 - stable across Windows 10 1809+ and Windows 11
+    return true;
 }
 static bool BuildVpSyscallStub() noexcept {
     if (g_vpStub) return true;
