@@ -5801,6 +5801,10 @@ static void InlineHookVirtualProtect() noexcept {
     tr[12] = 0xE9;                                          // jmp rel32
     const int32_t delta = static_cast<int32_t>(reinterpret_cast<uintptr_t>(p + 12) - reinterpret_cast<uintptr_t>(tr + 13));
     std::memcpy(tr + 13, &delta, 4);
+    // Set RealVirtualProtect BEFORE installing the hook patch: if another thread calls
+    // VirtualProtect between the patch and this assignment, Hook_VirtualProtect would
+    // call RealVirtualProtect == nullptr -> jump to 0x0 -> crash (AV write at 0x0).
+    RealVirtualProtect = reinterpret_cast<VP_t>(tr);
     // Install the hook: mov rax, Hook_VirtualProtect; jmp rax
     uint8_t code[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };
     void* fn = reinterpret_cast<void*>(&Hook_VirtualProtect);
@@ -5808,8 +5812,6 @@ static void InlineHookVirtualProtect() noexcept {
     std::memcpy(p, code, sizeof(code));
     FlushInstructionCache(GetCurrentProcess(), p, sizeof(code));
     DWORD ig{}; VirtualProtect(p, 16, old, &ig);
-    // Set RealVirtualProtect to the trampoline so Hook_VirtualProtect can call the original.
-    RealVirtualProtect = reinterpret_cast<VP_t>(tr);
     Log("inline hook: kernel32!VirtualProtect (decryption page scan on EXECUTE_READ)\r\n");
 }
 
