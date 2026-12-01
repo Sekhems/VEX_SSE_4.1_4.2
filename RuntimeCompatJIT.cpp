@@ -4360,6 +4360,9 @@ int g_spoofMode = 1;                 // 0 = truthful, 1 = spoof every CPUID site
 int g_spoofAvx2 = 1; // 1 = объявлять AVX2; 0 = только SSE4.2 + AVX128 (для игр с быстрым fallback-кодом)
 uintptr_t g_exeBase = 0;
 volatile LONG g_entryWatchArmed = 0;   // DR0 (entry execute) + DR2/DR3 (.text write watchpoints) armed
+volatile LONG g_pageProtectionActive = 0;  // image .text pages protected as EXECUTE_READ; writes AV -> per-page DR2 scan
+uintptr_t g_pageWriteTrapPage = 0;     // page armed with the per-page DR2 write trap (current thread)
+volatile LONG g_pageWriteTrapArmed = 0;// per-page DR2 write trap is armed (distinguishes it from the entry watchpoint DR2)
 uintptr_t g_watchAddr = 0;             // current leading watchpoint page (diagnostics)
 uintptr_t g_watchEnd = 0;              // one past the last executable page (watchpoint limit)
 uintptr_t g_watchEntry = 0;            // exe entry used for DR0 (header-independent)
@@ -5233,6 +5236,32 @@ static void ScanOnePage(uintptr_t pageAddr) noexcept {
     __except (EXCEPTION_EXECUTE_HANDLER) { }
 }
 
+// Protect every executable (MEM_IMAGE, PAGE_EXECUTE*) page of the exe image as PAGE_EXECUTE_READ
+// (execute+read, NO write). The packer's decryption stub writes decrypted .text into the image;
+// each such write triggers EXCEPTION_ACCESS_VIOLATION. The VEH handler then temporarily restores
+// PAGE_READWRITE, arms a per-page DR2 write watchpoint on the faulting page, and after the write
+// completes (DR2 fires) trap-scans the page and restores PAGE_EXECUTE_READWRITE. This catches EVERY
+// decrypted page deterministically - unlike hardware write watchpoints (2-page DR2/DR3 limit).
+static size_t ProtectImageTextPages() noexcept {
+    size_t n = 0;
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return 0;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+    const uintptr_t end = ResolveImageRange(base);
+    if (!end) return 0;
+    for (uintptr_t addr = base; addr < end; addr += 0x1000) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) < sizeof(mbi)) continue;
+        if (mbi.Type != MEM_IMAGE) continue;
+        // Only protect currently-executable pages (.text). Skip pages already read-only.
+        if (mbi.Protect != PAGE_EXECUTE_READWRITE && mbi.Protect != PAGE_EXECUTE_READ) continue;
+        if (mbi.Protect == PAGE_EXECUTE_READ) continue;   // already no-write
+        DWORD old{};
+        if (VirtualProtect(reinterpret_cast<void*>(addr), 0x1000, PAGE_EXECUTE_READ, &old)) ++n;
+    }
+    return n;
+}
+
 // VEH-side handler for the entry debug-watchpoint system. Depending on the trigger:
 //   kTrapEntry  - entry 0xCC fired: entry page is decrypted; scan the decrypted pages (≤256).
 //   kTrapEntry  - DR0 fired (the exe entry): scan the decrypted pages (≤256) - the page under RIP is
@@ -5300,6 +5329,16 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         } catch (...) {}
         if (g_prescan) InterlockedExchange(&g_prescanPending, 1);
         Log("entry scan: %zu decrypted page(s) trap-scanned\r\n", scanned);
+        // Switch from hardware write watchpoints (2-page DR2/DR3 limit) to page-protection:
+        // make every .text page PAGE_EXECUTE_READ so each decryption write AVs. The AV handler
+        // arms a per-page DR2, and after the write completes the DR2 single-step scans the page.
+        // This catches EVERY decrypted page, not just the 2 watched by DR2/DR3.
+        if (!g_pageProtectionActive) {
+            DisarmEntryBreakpoint();
+            const size_t np = ProtectImageTextPages();
+            g_pageProtectionActive = 1;
+            Log("image .text pages protected as EXECUTE_READ: %zu page(s); write-AV catch armed\r\n", np);
+        }
     }
     InterlockedExchange(&g_entryScanBusy, 0);
     return true;
@@ -6090,6 +6129,22 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_SINGLE_STEP) {
+        // Per-page DR2 write trap (page-protection mode): the packer just wrote a decrypted .text
+        // page. Scan it, restore EXECUTE_READWRITE, and clear the trap. This is distinguished from
+        // the entry watchpoint DR2 by g_pageWriteTrapArmed.
+        if (g_pageWriteTrapArmed && ep->ContextRecord) {
+            const uintptr_t pg = g_pageWriteTrapPage;
+            ep->ContextRecord->Dr2 = 0;
+            ep->ContextRecord->Dr7 &= ~0x60010u;
+            g_pageWriteTrapArmed = 0;
+            g_pageWriteTrapPage = 0;
+            if (pg) {
+                ScanOnePage(pg);
+                DWORD oldProt{};
+                VirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &oldProt);
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Debug-watchpoint trigger (entry execute / .text write watchpoint). Identify WHICH register
         // fired: DR0 = entry execute (L0+g0), DR2 = write to the trailing watched page, DR3 = write to
         // the leading watched page. Clear only the firing bit + its register, then let RunEntryScan
@@ -6116,6 +6171,30 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) {
+        // Page-protection mode: a write to a PAGE_EXECUTE_READ .text page by the packer's
+        // decryption stub. Restore RW so the write can complete, arm a per-page DR2 write
+        // watchpoint, and let the write finish - DR2 then fires and the single-step handler
+        // scans the (now decrypted) page and restores EXECUTE_READWRITE.
+        if (g_pageProtectionActive && ep->ExceptionRecord->ExceptionInformation &&
+            ep->ExceptionRecord->ExceptionInformation[0] == 1 &&   // 1 = write access
+            ep->ContextRecord) {
+            const uintptr_t faultAddr = static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+            if (faultAddr >= g_exeBase) {
+                const uintptr_t pg = faultAddr & ~static_cast<uintptr_t>(0xFFF);
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<void*>(pg), &mbi, sizeof(mbi)) >= sizeof(mbi) &&
+                    mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_EXECUTE_READ) {
+                    DWORD oldProt{};
+                    if (VirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_READWRITE, &oldProt)) {
+                        ep->ContextRecord->Dr2 = static_cast<DWORD64>(pg);
+                        ep->ContextRecord->Dr7 = (ep->ContextRecord->Dr7 & ~0x60010u) | 0x60010u;
+                        g_pageWriteTrapPage = pg;
+                        g_pageWriteTrapArmed = 1;
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
+            }
+        }
         uintptr_t site = 0;
         if (InSlabInfo(static_cast<uintptr_t>(ep->ContextRecord->Rip), site)) {
             static volatile LONG n = 0;
