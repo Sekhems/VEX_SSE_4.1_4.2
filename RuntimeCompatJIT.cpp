@@ -4410,6 +4410,7 @@ static void SpoofCpuid(int r[4], uint32_t leaf, uint32_t sub) noexcept {
 static bool RestoreTrapAt(uintptr_t addr) noexcept;
 static bool RunEntryScan(uintptr_t triggerAddr) noexcept;
 static void AdvanceEntryWatchpoints() noexcept;
+static void DisarmEntryBreakpoint() noexcept;
 
 static LONG HandleTrapBreakpoint(EXCEPTION_POINTERS* ep) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
