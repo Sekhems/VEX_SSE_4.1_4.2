@@ -5220,9 +5220,10 @@ static void ScanOnePage(uintptr_t pageAddr) noexcept {
             const uintptr_t regionStart = pageAddr & ~static_cast<uintptr_t>(0xFFF);
             if (!regionEnd || regionEnd <= regionStart) return;
             const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
-            // Use a synthetic RVA (pageAddr - regionStart) so ScanPageForTraps gets a nonzero offset.
+            // Use regionStart as mod so TryInstallTrapDecodeOnly computes target = regionStart + rva
+            // = regionStart + (pageAddr - regionStart) = pageAddr (the correct trap address).
             const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
-            ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, regionEnd - pageAddr);
+            ScanPageForTraps(reinterpret_cast<HMODULE>(regionStart), rf, nrf, pageRva, page, 0x1000, regionEnd - pageAddr);
             return;
         }
         const DWORD pageRva = static_cast<DWORD>(pageAddr - baseAddr);
@@ -5284,7 +5285,7 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
                         if (done) continue;
                         // Decode-only: no .pdata for this region, so rf/nrf stay 0.
                         const DWORD rva = static_cast<DWORD>(pageAddr - regionStart);
-                        ScanPageForTraps(exe, nullptr, 0, rva, pgPtr, 0x1000, regionEnd - pageAddr);
+                        ScanPageForTraps(reinterpret_cast<HMODULE>(regionStart), nullptr, 0, rva, pgPtr, 0x1000, regionEnd - pageAddr);
                         ++scanned;
                     }
                 }
