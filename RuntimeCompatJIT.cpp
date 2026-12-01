@@ -4362,6 +4362,7 @@ uintptr_t g_exeBase = 0;
 volatile LONG g_entryWatchArmed = 0;   // DR0 (entry execute) + DR2/DR3 (.text write watchpoints) armed
 uintptr_t g_watchAddr = 0;             // current leading watchpoint page (diagnostics)
 uintptr_t g_watchEnd = 0;              // one past the last executable page (watchpoint limit)
+uintptr_t g_watchEntry = 0;            // exe entry used for DR0 (header-independent)
 volatile LONG g_entryScanBusy = 0;     // re-entrancy guard for the entry/watch VEH scans
 volatile LONG g_prescanPending = 0;    // prescan requested (entry scan fired / module fully decrypted)
 uint32_t g_spoofRvas[64]{};
@@ -4567,7 +4568,10 @@ static bool LooksLikeCode(const uint8_t* b, size_t n) noexcept {
 static uint64_t SampleHash(HMODULE mod) noexcept {
     uint64_t h = 1469598103934665603ull;
     auto* base = reinterpret_cast<const uint8_t*>(mod);
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return 0;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) || sec[i].Misc.VirtualSize < 4096) continue;
@@ -4584,7 +4588,13 @@ static uint64_t SampleHash(HMODULE mod) noexcept {
 
 static bool ModuleCodeLooksReady(HMODULE mod) noexcept {
     auto* base = reinterpret_cast<const uint8_t*>(mod);
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    // PE headers may be OBFUSCATED in packed exes - reading NumberOfSections from garbage could walk
+    // off the image. If the headers do not look valid, assume the module is packed/encrypted (the safe
+    // assumption: it routes into the incremental watchpoint/scan path instead of a blind full scan).
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return false;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) || sec[i].Misc.VirtualSize < 4096) continue;
@@ -4707,20 +4717,30 @@ static size_t ScanPagesForTraps(HMODULE mod, bool requireDecrypted, size_t maxPa
     size_t scanned = 0;
     __try {
         auto* base = reinterpret_cast<const uint8_t*>(mod);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
+        // PE headers may be OBFUSCATED in packed/encrypted exes (the packer stub overwrites them in
+        // memory after the loader maps the image). Do NOT bail out on a bad signature - fall back to
+        // the whole mapped image range via VirtualQuery (ResolveImageRange), decode-only mode.
         auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return 0;
-        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
-        const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-        // The exception directory (.pdata) may be missing or obfuscated in packed/encrypted exes.
-        // Do NOT bail out: with nrf == 0 the decode-only install path still traps CPUID/XGETBV/
-        // TZCNT/LZCNT by pattern + decode, so the spoof can still activate.
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
+            auto* ntRaw = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (ntRaw->Signature == IMAGE_NT_SIGNATURE && ntRaw->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+                nt = ntRaw;
+            }
+        }
         const RUNTIME_FUNCTION* rf = nullptr;
         size_t nrf = 0;
-        if (dd.VirtualAddress && dd.Size) {
-            rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
-            nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
-            if (nrf == 0) { rf = nullptr; }
+        if (nt) {
+            const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+            // The exception directory (.pdata) may be missing or obfuscated in packed/encrypted exes.
+            // Do NOT bail out: with nrf == 0 the decode-only install path still traps CPUID/XGETBV/
+            // TZCNT/LZCNT by pattern + decode, so the spoof can still activate.
+            if (dd.VirtualAddress && dd.Size) {
+                rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
+                nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
+                if (nrf == 0) { rf = nullptr; }
+            }
         }
         if (!rf) {
             // .pdata unavailable: decode-only mode. Log once per module scan so it is not silent.
@@ -4730,24 +4750,27 @@ static size_t ScanPagesForTraps(HMODULE mod, bool requireDecrypted, size_t maxPa
         }
         // Collect the executable ranges to scan. Packed/encrypted exes may carry an OBFUSCATED section
         // table in memory (no section carries IMAGE_SCN_MEM_EXECUTE) - in that case fall back to the
-        // whole image range (base .. base+SizeOfImage); LooksLikeCode gates which pages actually get
+        // whole image range (base .. imageEnd); LooksLikeCode gates which pages actually get
         // trap-scanned, so encrypted/non-code pages are skipped safely.
         // NOTE: __try forbids C++ objects with destructors (e.g. std::vector) anywhere in this
         // function, so use a fixed raw array (max 96 sections) instead of std::vector.
         struct Range { DWORD rva; size_t size; };
         Range ranges[96];
         size_t nRanges = 0;
-        auto* sec = IMAGE_FIRST_SECTION(nt);
-        for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
-            if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-            if (nRanges < 96) ranges[nRanges].rva = sec[si].VirtualAddress;
-            if (nRanges < 96) ranges[nRanges].size = sec[si].Misc.VirtualSize;
-            if (nRanges < 96) ++nRanges;
+        if (nt) {
+            auto* sec = IMAGE_FIRST_SECTION(nt);
+            for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+                if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+                if (nRanges < 96) ranges[nRanges].rva = sec[si].VirtualAddress;
+                if (nRanges < 96) ranges[nRanges].size = sec[si].Misc.VirtualSize;
+                if (nRanges < 96) ++nRanges;
+            }
         }
         if (nRanges == 0) {
-            // Obfuscated section table: scan the whole mapped image, page by page.
+            // Obfuscated section table (or headers): scan the whole mapped image, page by page.
+            const uintptr_t imageEnd = ResolveImageRange(baseAddr);
             ranges[0].rva = 0;
-            ranges[0].size = static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
+            ranges[0].size = static_cast<size_t>(imageEnd - baseAddr);
             nRanges = 1;
         }
         for (size_t ri = 0; ri < nRanges; ++ri) {
@@ -4782,29 +4805,55 @@ static size_t ScanDecryptedPages(HMODULE mod, size_t maxPages) noexcept {
     return ScanPagesForTraps(mod, true, maxPages, nCpuid, nXgetbv, nTz, nLz);
 }
 
+// Resolve the end of a module's mapped image WITHOUT trusting PE headers: walk committed MEM_IMAGE
+// regions via VirtualQuery. Packed/encrypted exes (Denuvo-style) carry OBFUSCATED PE headers AND
+// section tables in memory - the packer's stub overwrites them after the loader mapped the image - so
+// no PE field (SizeOfImage, section flags, .pdata) can be trusted. VirtualQuery reflects the actual
+// memory layout the loader created, so it is reliable regardless of header obfuscation.
+static uintptr_t ResolveImageRange(uintptr_t base) noexcept {
+    uintptr_t end = base;
+    uintptr_t cursor = base;
+    for (;;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) break;
+        if (mbi.Type != MEM_IMAGE) break;                     // left the image region
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd > end) end = regionEnd;
+        if (mbi.State != MEM_COMMIT) { cursor = regionEnd; continue; }  // skip free/reserved gaps
+        cursor = regionEnd;
+        if (cursor - base > (16ull << 20)) break;            // safety cap: 16 MiB
+    }
+    return end;
+}
+
 // End of the image + the first page boundary after the entry page: the DR2/DR3 write watchpoints start
 // there and advance as the decryption stub writes .text pages.
 //
-// IMPORTANT: packed/encrypted exes (Denuvo-style) frequently carry an OBFUSCATED section table in
-// memory - no section reliably carries IMAGE_SCN_MEM_EXECUTE, so a section-table-based range would
-// return "no executable sections" and the watchpoints would never arm (the DR0 entry breakpoint would
-// also never arm, the exe would never be trap-scanned, and the AVX2-checking CPUID would run on real
-// hardware -> instant "AVX2 no support" crash). The loader always keeps SizeOfImage valid, so the
-// watch range is derived from SizeOfImage instead of the section table.
-static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd) noexcept {
+// Entry is taken from the PE header if it looks valid; otherwise the module base is used as a
+// best-effort DR0 (if it is not the real entry, DR0 simply never fires and the write-watchpoints +
+// incremental scan carry the load).
+static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t& entryOut) noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
-    if (!exe) return false;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return false;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    if (!exe) { Log("entry watch range: GetModuleHandleW(nullptr) failed\r\n"); return false; }
     const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
-    const uintptr_t entry = base + nt->OptionalHeader.AddressOfEntryPoint;
-    const uintptr_t end = base + nt->OptionalHeader.SizeOfImage;
-    if (!entry || end <= base) return false;
+    uintptr_t entry = base;                                  // best-effort default: module base
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
+        if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            const uintptr_t ep = nt->OptionalHeader.AddressOfEntryPoint;
+            if (ep) entry = base + ep;
+        }
+    }
+    const uintptr_t end = ResolveImageRange(base);
+    if (end <= base) { Log("entry watch range: no image region (base=%p)\r\n", reinterpret_cast<void*>(base)); return false; }
+    entryOut = entry;
     watchEnd = end;
     watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
     if (watchAddr >= watchEnd) watchAddr = 0;
+    Log("entry watch range: base=%p entry=%p imageEnd=%p watch=%p\r\n",
+        reinterpret_cast<void*>(base), reinterpret_cast<void*>(entry),
+        reinterpret_cast<void*>(end), watchAddr ? reinterpret_cast<void*>(watchAddr) : nullptr);
     return true;
 }
 
@@ -4821,14 +4870,10 @@ static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd) noexcept 
 static void InstallEntryWatchpoints() noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     if (!exe) return;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-    const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
-    if (!entry) return;
-    uintptr_t watchAddr = 0, watchEnd = 0;
-    if (!EntryWatchRange(watchAddr, watchEnd)) { Log("entry watchpoint arm: no executable sections\r\n"); return; }
+    uintptr_t watchAddr = 0, watchEnd = 0, entry = 0;
+    // EntryWatchRange resolves the entry (PE header if valid, else base) and the image range via
+    // VirtualQuery - neither depends on the (possibly obfuscated) PE headers.
+    if (!EntryWatchRange(watchAddr, watchEnd, entry)) { Log("entry watchpoint arm: no image range\r\n"); return; }
     const uintptr_t p1 = watchAddr;                                   // trailing page
     const uintptr_t p2 = (p1 && p1 + 0x1000 < watchEnd) ? p1 + 0x1000 : 0;   // leading page
     uint32_t dr7 = 0x10001u;                                           // DR0: L0 + g0 (execute at entry)
@@ -4872,6 +4917,7 @@ static void InstallEntryWatchpoints() noexcept {
     CloseHandle(snap);
     if (armedThreads > 0) {
         g_entryWatchArmed = 1;
+        g_watchEntry = entry;
         g_watchAddr = p1;   // trailing page = window start; RunEntryScan checks page >= g_watchAddr
         Log("entry watchpoints armed: entry=%p watch=%p..%p (%d/%d thread(s))\r\n",
             reinterpret_cast<void*>(entry),
@@ -4889,12 +4935,10 @@ static void InstallEntryWatchpoints() noexcept {
 static void InstallEntryTrap() noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     if (!exe) return;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-    const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
-    if (!entry) return;
+    // Use EntryWatchRange to resolve the entry (PE header if valid, else module base) - does not
+    // depend on the (possibly obfuscated) PE headers.
+    uintptr_t wAddr = 0, wEnd = 0, entry = 0;
+    if (!EntryWatchRange(wAddr, wEnd, entry)) return;
     const uint8_t* page = reinterpret_cast<const uint8_t*>(entry & ~static_cast<uintptr_t>(0xFFF));
     if (!LooksLikeCode(page, 0x1000)) { Log("entry trap: entry page not decrypted yet, skipped\r\n"); return; }
     ZydisDecodedInstruction in{};
@@ -4911,45 +4955,50 @@ static void ScanOnePage(uintptr_t pageAddr) noexcept {
     __try {
         HMODULE exe = GetModuleHandleW(nullptr);
         auto* base = reinterpret_cast<const uint8_t*>(exe);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
+        // PE headers may be OBFUSCATED in packed exes - do not bail out. Use decode-only mode and
+        // accept the page if it lies inside the mapped image (ResolveImageRange, header-independent).
         auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
-        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-        const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-        const RUNTIME_FUNCTION* rf = nullptr;
-        size_t nrf = 0;
-        if (dd.VirtualAddress && dd.Size) {
-            rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
-            nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
-            if (nrf == 0) rf = nullptr;
-        }
-        // If .pdata is unavailable, rf stays null and nrf stays 0 -> decode-only install.
-        auto* sec = IMAGE_FIRST_SECTION(nt);
-        bool found = false;
-        // Find the section containing this page. If the section table is obfuscated (no EXECUTE
-        // sections - packed exes), fall back to the whole image range.
-        for (WORD si = 0; si < nt->FileHeader.NumberOfSections && !found; ++si) {
-            if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-            const uint8_t* b = base + sec[si].VirtualAddress;
-            const size_t sz = sec[si].Misc.VirtualSize;
-            const uintptr_t s = reinterpret_cast<uintptr_t>(b);
-            if (pageAddr >= s && pageAddr < s + sz) {
-                const size_t off = pageAddr - s;
-                const size_t pageLen = std::min<size_t>(0x1000, sz - off);
-                ScanPageForTraps(exe, rf, nrf, static_cast<DWORD>(sec[si].VirtualAddress + static_cast<uint32_t>(off)),
-                                 b + off, pageLen, sz - off);
-                found = true;
-                break;
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
+            auto* ntRaw = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (ntRaw->Signature == IMAGE_NT_SIGNATURE && ntRaw->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+                nt = ntRaw;
             }
         }
-        if (found) return;
-        // Fallback: whole-image scan of this page.
-        const size_t imgSize = static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
-        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(exe);
-        if (pageAddr < baseAddr || pageAddr >= baseAddr + imgSize) return;
+        const RUNTIME_FUNCTION* rf = nullptr;
+        size_t nrf = 0;
+        if (nt) {
+            const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+            if (dd.VirtualAddress && dd.Size) {
+                rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
+                nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
+                if (nrf == 0) rf = nullptr;
+            }
+        }
+        // If .pdata is unavailable, rf stays null and nrf stays 0 -> decode-only install.
+        if (nt) {
+            auto* sec = IMAGE_FIRST_SECTION(nt);
+            for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+                if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+                const uint8_t* b = base + sec[si].VirtualAddress;
+                const size_t sz = sec[si].Misc.VirtualSize;
+                const uintptr_t s = reinterpret_cast<uintptr_t>(b);
+                if (pageAddr >= s && pageAddr < s + sz) {
+                    const size_t off = pageAddr - s;
+                    const size_t pageLen = std::min<size_t>(0x1000, sz - off);
+                    ScanPageForTraps(exe, rf, nrf, static_cast<DWORD>(sec[si].VirtualAddress + static_cast<uint32_t>(off)),
+                                     b + off, pageLen, sz - off);
+                    return;
+                }
+            }
+        }
+        // Fallback: whole-image scan of this page. Bounds from ResolveImageRange (header-independent).
+        const uintptr_t imageEnd = ResolveImageRange(baseAddr);
+        if (pageAddr < baseAddr || pageAddr >= imageEnd) return;
         const DWORD pageRva = static_cast<DWORD>(pageAddr - baseAddr);
         const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
-        ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, imgSize - pageRva);
+        ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, imageEnd - pageAddr);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { }
 }
@@ -4992,13 +5041,8 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
 // cleared the single-step flag and restored dr7, so applying a fresh context here is safe.
 static void AdvanceEntryWatchpoints() noexcept {
     if (!g_entryWatchArmed || !g_watchAddr || !g_watchEnd) return;
-    HMODULE exe = GetModuleHandleW(nullptr);
-    if (!exe) return;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-    const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
+    // Use the stored entry (header-independent) rather than re-parsing PE headers.
+    const uintptr_t entry = g_watchEntry;
     uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
     if (p2 >= g_watchEnd) p2 = 0;
     uint32_t dr7 = 0x10001u;                                           // DR0: entry execute
@@ -5042,13 +5086,8 @@ static void AdvanceEntryWatchpoints() noexcept {
 // would stay deaf to the next decryption write.
 static void RearmThreadWatchpoints(CONTEXT* c) noexcept {
     if (!g_entryWatchArmed || !c || !g_watchEnd) return;
-    HMODULE exe = GetModuleHandleW(nullptr);
-    if (!exe) return;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-    const uintptr_t entry = reinterpret_cast<uintptr_t>(exe) + nt->OptionalHeader.AddressOfEntryPoint;
+    // Use the stored entry (header-independent) rather than re-parsing PE headers.
+    const uintptr_t entry = g_watchEntry;
     uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
     if (p2 >= g_watchEnd) p2 = 0;
     uint32_t dr7 = 0x10001u;                                           // DR0: entry execute
@@ -5061,13 +5100,8 @@ static void RearmThreadWatchpoints(CONTEXT* c) noexcept {
 }
 
 static void ScanModuleForTraps(HMODULE mod) noexcept {
-    auto* base = reinterpret_cast<const uint8_t*>(mod);
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-    const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-    if (!dd.VirtualAddress || !dd.Size) { Log("module has no exception directory; traps not installed\r\n"); return; }
+    // Do NOT bail out on obfuscated headers or a missing .pdata: ScanPagesForTraps handles both
+    // (header-independent range via VirtualQuery; decode-only install when .pdata is unavailable).
     size_t nCpuid, nXgetbv, nTz, nLz;
     ScanPagesForTraps(mod, false, static_cast<size_t>(-1), nCpuid, nXgetbv, nTz, nLz);
     Log("trap scan: cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n", nCpuid, nXgetbv, nTz, nLz);
@@ -5140,14 +5174,17 @@ static void EarlyInstall() noexcept {
         ScanModuleForTraps(exe);
     } else {
         Log("main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)\r\n");
-        uintptr_t wAddr = 0, wEnd = 0;
-        if (EntryWatchRange(wAddr, wEnd)) {
+        uintptr_t wAddr = 0, wEnd = 0, wEntry = 0;
+        if (EntryWatchRange(wAddr, wEnd, wEntry)) {
             g_watchAddr = wAddr;
             g_watchEnd = wEnd;
             InstallEntryWatchpoints();
             if (!g_entryWatchArmed) InstallEntryTrap();   // DR arming failed: fall back to the 0xCC entry trap
+            // The entry stub is already decrypted (it is running). Scan the decrypted pages NOW so any
+            // CPUID in the already-decrypted entry code is trapped before the AVX2 check runs.
+            try { ScanDecryptedPages(exe, 64); } catch (...) {}
         }
-        else Log("entry watchpoint arm: exe has no executable sections\r\n");
+        else Log("entry watchpoint arm: no image range found\r\n");
     }
 }
 
