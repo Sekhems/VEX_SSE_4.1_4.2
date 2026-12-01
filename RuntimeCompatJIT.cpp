@@ -5249,14 +5249,22 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
     size_t scanned = 0;
     const uintptr_t page = triggerAddr & ~static_cast<uintptr_t>(0xFFF);
     if (page >= g_watchAddr && page < g_watchEnd && g_watchEnd) {
-        try { ScanOnePage(page); ++scanned; } catch (...) {}
-        // Advance the watchpoint window forward (one page per step) to follow the decryption.
-        uintptr_t p = page + 0x1000;
+        // DR2/DR3 write watchpoint fired: the decryption stub just wrote a .text page.
+        // Scan a BATCH of pages (not just the triggered one) because the packer decrypts many
+        // pages between watchpoint fires - scanning only one page per fire loses the race.
+        const size_t kScanBatch = 48;
+        for (size_t b = 0; b < kScanBatch; ++b) {
+            const uintptr_t scanPage = g_watchAddr + b * 0x1000;
+            if (scanPage >= g_watchEnd) break;
+            try { ScanOnePage(scanPage); ++scanned; } catch (...) {}
+        }
+        // Advance the watchpoint window forward by the batch size to follow the decryption.
+        uintptr_t p = g_watchAddr + kScanBatch * 0x1000;
         if (p >= g_watchEnd) p = 0;
         g_watchAddr = p;
         AdvanceEntryWatchpoints();
-        Log("entry watchpoint scan: page %p scanned, window advanced to %p\r\n",
-            reinterpret_cast<void*>(page), p ? reinterpret_cast<void*>(p) : nullptr);
+        Log("entry watchpoint scan: %zu page(s) scanned from %p, window advanced to %p\r\n",
+            scanned, reinterpret_cast<void*>(page), p ? reinterpret_cast<void*>(p) : nullptr);
     } else {
         // The 0xCC trap at entry fired: the entry page is decrypted. Scan it and the surrounding
         // entry region. The entry may live in a separate MEM_PRIVATE/MEM_MAPPED region (packed exe
