@@ -4814,25 +4814,48 @@ static size_t ScanDecryptedPages(HMODULE mod, size_t maxPages) noexcept {
 // BEFORE any packer stub has a chance to obfuscate the in-memory PE headers. So this field holds the
 // correct entry point even when the in-memory nt->OptionalHeader.AddressOfEntryPoint is garbage.
 // This is the most reliable source for packed/encrypted exes (Denuvo-style) with obfuscated headers.
-static uintptr_t FindEntryViaPEB() noexcept {
+static uintptr_t FindEntryViaPEB() {
     __try {
-        // PEB pointer is at gs:[0x60] on x64 Windows.
-        const uintptr_t peb = static_cast<uintptr_t>(__readgsqword(0x60));
-        if (!peb) return 0;
+        uintptr_t peb = 0;
+        // Primary: NtQueryInformationProcess(ProcessBasicInformation=0) -> PROCESS_BASIC_INFORMATION.
+        // The first field is PebBaseAddress (PVOID). This is more reliable than __readgsqword.
+        {
+            auto* ntdll = GetModuleHandleW(L"ntdll.dll");
+            if (ntdll) {
+                typedef LONG (NTAPI* NtQIP_t)(HANDLE, DWORD, PVOID, ULONG, PULONG);
+                auto NtQIP = reinterpret_cast<NtQIP_t>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
+                if (NtQIP) {
+                    struct PBI { PVOID PebBaseAddress; } pbi{};
+                    ULONG ret{};
+                    if (NtQIP(GetCurrentProcess(), 0, &pbi, sizeof(pbi), &ret) == 0)
+                        peb = reinterpret_cast<uintptr_t>(pbi.PebBaseAddress);
+                }
+            }
+        }
+        // Fallback: gs:[0x60] on x64 Windows.
+        if (!peb) peb = static_cast<uintptr_t>(__readgsqword(0x60));
+        if (!peb) { Log("PEB read: no PEB address (NtQIP and gs both failed)\r\n"); return 0; }
         // PEB.Ldr is at offset 0x10 (pointer to PEB_LDR_DATA).
         const uintptr_t ldr = peb + 0x10;
         const uintptr_t ldrVal = *reinterpret_cast<const uintptr_t*>(ldr);
-        if (!ldrVal) return 0;
+        if (!ldrVal) { Log("PEB read: PEB.Ldr=0 (peb=%p)\r\n", reinterpret_cast<void*>(peb)); return 0; }
         // PEB_LDR_DATA.InInitializationOrderModuleList is a LIST_ENTRY at offset 0x30.
         // The Flink points to the InInitializationOrderLinks.Flink of the first entry (the main exe).
         const uintptr_t listFlink = *reinterpret_cast<const uintptr_t*>(ldrVal + 0x30);
-        if (!listFlink) return 0;
+        if (!listFlink) { Log("PEB read: InInitOrderModuleList.Flink=0 (ldr=%p)\r\n", reinterpret_cast<void*>(ldrVal)); return 0; }
         // LDR_DATA_TABLE_ENTRY.InInitializationOrderLinks is at offset 0x20; EntryPoint at 0x38.
         const uintptr_t firstEntry = listFlink - 0x20;
         const uintptr_t ep = *reinterpret_cast<const uintptr_t*>(firstEntry + 0x38);
+        if (!ep) { Log("PEB read: first entry EntryPoint=0 (firstEntry=%p)\r\n", reinterpret_cast<void*>(firstEntry)); return 0; }
+        Log("PEB read: entry=%p (peb=%p ldr=%p listFlink=%p firstEntry=%p)\r\n",
+            reinterpret_cast<void*>(ep), reinterpret_cast<void*>(peb), reinterpret_cast<void*>(ldrVal),
+            reinterpret_cast<void*>(listFlink), reinterpret_cast<void*>(firstEntry));
         return ep;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("PEB read: SEH exception caught (code=0x%08lX)\r\n", GetExceptionCode());
+        return 0;
+    }
 }
 
 // Resolve the end of a module's mapped image WITHOUT trusting PE headers: walk committed MEM_IMAGE
