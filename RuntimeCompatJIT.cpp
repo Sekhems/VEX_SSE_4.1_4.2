@@ -201,16 +201,16 @@ static bool BuildVpSyscallStub() noexcept {
     // With 8B all the moves were reversed, scrambling every argument → 0xC0000005.
     //   mov r10, rcx     ; 45 8A D1   (REX.W=1, REX.R=1: reg=r10, r/m=rcx)
     //   mov rcx, rdx     ; 41 8A CA   (REX.W=1: reg=rcx, r/m=rdx)
-    //   mov rdx, r8      ; 49 8A C0   (REX.W=1, REX.B=1: reg=rdx, r/m=r8)
-    //   mov r8, r9       ; 4F 8A D8   (REX.W=1, REX.R=1, REX.B=1: reg=r8, r/m=r9)
+    //   mov rdx, r8      ; 49 8A D0   (REX.W=1, REX.B=1: reg=rdx, r/m=r8)
+    //   mov r8, r9       ; 4F 8A C1   (REX.W=1, REX.R=1, REX.B=1: reg=r8, r/m=r9)
     //   mov r9, [rsp+8]  ; 45 8A 4C 24 08 (REX.W=1, REX.R=1: reg=r9, r/m=SIB[rsp+8])
     //   mov eax, imm32   ; B8 <num>
     //   syscall          ; 0F 05
     //   ret              ; C3
     s[0]  = 0x45; s[1]  = 0x8A; s[2]  = 0xD1;
     s[3]  = 0x41; s[4]  = 0x8A; s[5]  = 0xCA;
-    s[6]  = 0x49; s[7]  = 0x8A; s[8]  = 0xC0;
-    s[9]  = 0x4F; s[10] = 0x8A; s[11] = 0xD8;
+    s[6]  = 0x49; s[7]  = 0x8A; s[8]  = 0xD0;
+    s[9]  = 0x4F; s[10] = 0x8A; s[11] = 0xC1;
     s[12] = 0x45; s[13] = 0x8A; s[14] = 0x4C; s[15] = 0x24; s[16] = 0x08;
     s[17] = 0xB8;
     *reinterpret_cast<uint32_t*>(s + 18) = num;
