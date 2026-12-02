@@ -4948,6 +4948,64 @@ static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
     return scanned;
 }
 
+// Scan ALL committed MEM_PRIVATE regions in the process for native CPUID/XGETBV/TZCNT/LZCNT
+// and install traps. VMProtect decompresses its VM interpreter into VirtualAlloc regions that
+// are not near the entry point or the MEM_IMAGE image. This enumerates the entire process
+// address space and scans every committed private region that looks like code.
+static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+    nCpuid = nXgetbv = nTz = nLz = 0;
+    size_t scanned = 0;
+    // Enumerate from low memory to high
+    for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
+            cursor += 0x1000;
+            continue;
+        }
+        if (mbi.State != MEM_COMMIT) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (cursor < 0x10000 || cursor > 0x7FFFFFFFFFF0000ull) break;
+            continue;
+        }
+        if (mbi.Type != MEM_PRIVATE) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+        // Cap each region to 512 pages (2 MiB) to avoid huge allocations
+        const size_t totalPages = (regionEnd - regionStart) / 0x1000;
+        const size_t pagesToScan = std::min<size_t>(totalPages, 512);
+
+        for (size_t pg = 0; pg < pagesToScan; ++pg) {
+            const uintptr_t pageAddr = regionStart + pg * 0x1000;
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            if (!LooksLikeCode(page, 0x1000)) continue;
+
+            AcquireSRWLockExclusive(&g_trapLock);
+            const bool done = g_scannedPages.count(pageAddr) != 0;
+            if (!done) g_scannedPages.insert(pageAddr);
+            ReleaseSRWLockExclusive(&g_trapLock);
+            if (done) continue;
+
+            const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
+            size_t pgCpuid = 0, pgXgetbv = 0, pgTz = 0, pgLz = 0;
+            for (size_t k = 3; k < 0x1000; ++k) {
+                DetectAndInstallAt(page, k, 0x1000, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                  nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            }
+            nCpuid += pgCpuid;
+            nXgetbv += pgXgetbv;
+            nTz += pgTz;
+            nLz += pgLz;
+            ++scanned;
+        }
+        cursor = regionEnd;
+        if (cursor > 0x7FFFFFFFFFF0000ull) break;
+    }
+    return scanned;
+}
+
 // Byte-pattern detection at b[k] (same patterns as the original whole-module scan). `secLen` bounds the
 // lookahead reads, so a pattern straddling the end of the scanned page is still recognised when the rest
 // of the section is (or becomes) decrypted; bytes beyond it are never read.
@@ -5637,6 +5695,17 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
                     vmScanned, vmCpuid, vmXgetbv, vmTz, vmLz);
             else
                 Log("VM stub scan: %zu page(s), no traps found\r\n", vmScanned);
+
+            // VMProtect decompresses its VM interpreter into VirtualAlloc MEM_PRIVATE regions
+            // that are not near the entry point. Scan ALL committed private regions to find
+            // native CPUID/XGETBV instructions in the VM stub.
+            size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
+            const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
+            if (allCpuid + allXgetbv + allTz + allLz > 0)
+                Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                    allScanned, allCpuid, allXgetbv, allTz, allLz);
+            else
+                Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
 
             // Also scan the standard image region (the packer stub's own code may contain traps).
             scanned += ScanDecryptedPages(exe, 256);
