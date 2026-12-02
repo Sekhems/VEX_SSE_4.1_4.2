@@ -4964,12 +4964,11 @@ static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
 static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) {
     nCpuid = nXgetbv = nTz = nLz = 0;
     size_t scanned = 0;
+    size_t regionsChecked = 0;
     // Enumerate from low memory to high
     for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
-            // VirtualQuery fails on unmapped memory. Jump forward by 1 MiB instead of
-            // 0x1000 to avoid extremely slow iteration through large unmapped gaps.
             cursor += 0x100000;
             continue;
         }
@@ -4979,6 +4978,13 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
             continue;
         }
         if (mbi.Type != MEM_PRIVATE) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        // Only scan executable regions - VMProtect places its VM interpreter in RX/RWX memory.
+        // This dramatically reduces the scan scope vs scanning every readable private region.
+        const bool executable = (mbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE));
+        if (!executable) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
@@ -4994,7 +5000,7 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
             MEMORY_BASIC_INFORMATION mbi2{};
             if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi2, sizeof(mbi2))) continue;
             if (mbi2.State != MEM_COMMIT) continue;
-            // Skip pages that are not readable
+            // Skip pages that are not readable or are guard pages
             if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE)) || (mbi2.Protect & PAGE_GUARD)) continue;
             const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
             // Check if page looks like code - wrap in SEH to catch any access violation
@@ -5725,6 +5731,21 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
             else
                 Log("VM stub scan: %zu page(s), no traps found\r\n", vmScanned);
 
+            // VMProtect VM interpreter: scan executable MEM_PRIVATE regions for native CPUID/XGETBV.
+            // Do this immediately in RunEntryScan (before the game checks CPUID) - now optimized
+            // to only executable regions, so it's fast enough to not block the game.
+            if (!g_allPrivateScanned) {
+                Log("ALL private regions scan: starting (executable only) from entry\r\n");
+                size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
+                const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
+                g_allPrivateScanned = 1;
+                if (allCpuid + allXgetbv + allTz + allLz > 0)
+                    Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                        allScanned, allCpuid, allXgetbv, allTz, allLz);
+                else
+                    Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
+            }
+
             // Also scan the standard image region (the packer stub's own code may contain traps).
             scanned += ScanDecryptedPages(exe, 256);
         } catch (...) {}
@@ -6258,6 +6279,7 @@ static DWORD WINAPI WorkerMain(LPVOID) {
         // VMProtect VM interpreter: one-time scan of all MEM_PRIVATE regions for native CPUID/XGETBV.
         // Done in the worker thread (not RunEntryScan) to avoid blocking the game.
         if (!g_allPrivateScanned) {
+            Log("ALL private regions scan: starting (executable only)\r\n");
             size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
             const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
             g_allPrivateScanned = 1;
