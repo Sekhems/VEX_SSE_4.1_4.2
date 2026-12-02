@@ -4895,6 +4895,50 @@ static bool TryInstallTrapDecodeOnly(HMODULE mod, uint32_t rva,
     return true;
 }
 
+// Scan a raw memory region (not a PE module) for native CPUID/XGETBV/TZCNT/LZCNT
+// instructions and install traps. Used for VMProtect stub regions that are not
+// covered by PE module scanning. The VM interpreter itself uses native CPUID
+// to query real CPU features - trapping those lets us spoof AVX2.
+static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
+                                    size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+    nCpuid = nXgetbv = nTz = nLz = 0;
+    size_t scanned = 0;
+    const size_t maxPages = 512;  // cap at 512 pages (2 MiB)
+    const size_t regionSize = regionEnd - regionStart;
+    if (regionSize < 0x1000) return 0;
+    const size_t totalPages = regionSize / 0x1000;
+    const size_t pagesToScan = std::min<size_t>(totalPages, maxPages);
+
+    for (size_t pg = 0; pg < pagesToScan; ++pg) {
+        const uintptr_t pageAddr = regionStart + pg * 0x1000;
+        const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+        // Check if page looks like code
+        if (!LooksLikeCode(page, 0x1000)) continue;
+
+        // Check if already scanned
+        AcquireSRWLockExclusive(&g_trapLock);
+        const bool done = g_scannedPages.count(pageAddr) != 0;
+        if (!done) g_scannedPages.insert(pageAddr);
+        ReleaseSRWLockExclusive(&g_trapLock);
+        if (done) continue;
+
+        // Scan this page using the same pattern detection, but with decode-only
+        // install (no .pdata for raw regions).
+        const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
+        size_t pgCpuid = 0, pgXgetbv = 0, pgTz = 0, pgLz = 0;
+        for (size_t k = 3; k < 0x1000; ++k) {
+            DetectAndInstallAt(page, k, 0x1000, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                              nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+        }
+        nCpuid += pgCpuid;
+        nXgetbv += pgXgetbv;
+        nTz += pgTz;
+        nLz += pgLz;
+        ++scanned;
+    }
+    return scanned;
+}
+
 // Byte-pattern detection at b[k] (same patterns as the original whole-module scan). `secLen` bounds the
 // lookahead reads, so a pattern straddling the end of the scanned page is still recognised when the rest
 // of the section is (or becomes) decrypted; bytes beyond it are never read.
@@ -5572,6 +5616,19 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
                     }
                 }
             }
+            // VMProtect virtualizes CPUID: the VM interpreter in the stub uses native CPUID
+            // to query real CPU features. Scan a larger raw region around the entry point
+            // (up to 4 MiB) to find and trap those native CPUID instructions.
+            const uintptr_t vmScanStart = entryPage & ~static_cast<uintptr_t>(0xFFF);
+            const uintptr_t vmScanEnd = vmScanStart + (4ull << 20);  // 4 MiB from entry page
+            size_t vmCpuid = 0, vmXgetbv = 0, vmTz = 0, vmLz = 0;
+            const size_t vmScanned = ScanRawRegionForTraps(vmScanStart, vmScanEnd, vmCpuid, vmXgetbv, vmTz, vmLz);
+            if (vmCpuid + vmXgetbv + vmTz + vmLz > 0)
+                Log("VM stub scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                    vmScanned, vmCpuid, vmXgetbv, vmTz, vmLz);
+            else
+                Log("VM stub scan: %zu page(s), no traps found\r\n", vmScanned);
+
             // Also scan the standard image region (the packer stub's own code may contain traps).
             scanned += ScanDecryptedPages(exe, 256);
         } catch (...) {}
