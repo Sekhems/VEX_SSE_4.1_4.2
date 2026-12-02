@@ -193,24 +193,18 @@ static bool BuildVpSyscallStub() noexcept {
     g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (!g_vpStub) return false;
     auto* s = g_vpStub;
-    // mov r10, rcx       ; 4C 8B D1   (syscall arg1 = calling arg1)
-    // mov r10, rcx       ; 45 8B D1   (syscall arg1 = calling arg1) - 64-bit, REX.W=1, REX.R=1
-    // mov rcx, rdx       ; 41 8B CA   (syscall arg2 = calling arg2) - 64-bit, REX.W=1
-    // mov rdx, r8        ; 49 8B D0   (syscall arg3 = calling arg3) - 64-bit, REX.W=1, REX.B=1
-    // mov r8, r9         ; 4D 8B C1   (syscall arg4 = calling arg4) - 64-bit, REX.W=1, REX.R=1, REX.B=1
-    // mov r9, [rsp+8]    ; 45 8B 4C 24 08  (syscall arg5 = calling arg5 on stack) - 64-bit, REX.W=1, REX.R=1
+    // Minimal syscall stub - same as ntdll's own stub:
+    // mov r10, rcx       ; 4C 8B D1  (syscall arg1 = calling arg1; RCX→R10 because syscall clobbers RCX)
     // mov eax, imm32     ; B8 <num>
     // syscall            ; 0F 05
     // ret                ; C3
-    s[0]=0x45; s[1]=0x8B; s[2]=0xD1;
-    s[3]=0x41; s[4]=0x8B; s[5]=0xCA;
-    s[6]=0x49; s[7]=0x8B; s[8]=0xD0;
-    s[9]=0x4D; s[10]=0x8B; s[11]=0xC1;
-    s[12]=0x45; s[13]=0x8B; s[14]=0x4C; s[15]=0x24; s[16]=0x08;
-    s[17]=0xB8;
-    *reinterpret_cast<uint32_t*>(s + 18) = num;
-    s[22]=0x0F; s[23]=0x05;
-    s[24]=0xC3;
+    // The syscall convention uses R10 for arg1, but RDX/R8/R9/stack are the SAME as the
+    // x64 calling convention, so no register shuffling is needed. Extra moves corrupt args.
+    s[0] = 0x4C; s[1] = 0x8B; s[2] = 0xD1;
+    s[3] = 0xB8;
+    *reinterpret_cast<uint32_t*>(s + 4) = num;
+    s[8] = 0x0F; s[9] = 0x05;
+    s[10] = 0xC3;
     FlushInstructionCache(GetCurrentProcess(), g_vpStub, 64);
     Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu)\r\n", static_cast<unsigned long>(num));
     return true;
