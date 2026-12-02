@@ -4863,8 +4863,8 @@ static bool TryInstallTrapAt(HMODULE mod, const RUNTIME_FUNCTION* rf, size_t nrf
         if (!DecodeAt(reinterpret_cast<const uint8_t*>(cur), std::min<size_t>(kMaxInstruction, end - cur), in, ops)) { okWalk = false; break; }
         cur += in.length;
     }
-    if (!okWalk) { Log("TryInstallTrapAt: RVA 0x%lX - decode walk FAILED at 0x%lX (mod=%p)\r\n", static_cast<unsigned long>(rva), reinterpret_cast<uintptr_t>(cur), mod); return false; }
-    if (cur != target) { Log("TryInstallTrapAt: RVA 0x%lX - walk ended at 0x%lX (not instruction boundary)\r\n", static_cast<unsigned long>(rva), reinterpret_cast<uintptr_t>(cur)); return false; }
+    if (!okWalk) { Log("TryInstallTrapAt: RVA 0x%lX - decode walk FAILED at 0x%lX (mod=%p)\r\n", static_cast<unsigned long>(rva), cur, mod); return false; }
+    if (cur != target) { Log("TryInstallTrapAt: RVA 0x%lX - walk ended at 0x%lX (not instruction boundary)\r\n", static_cast<unsigned long>(rva), static_cast<unsigned long>(cur)); return false; }
     if (!DecodeAt(reinterpret_cast<const uint8_t*>(target), std::min<size_t>(kMaxInstruction, end - target), in, ops)) { Log("TryInstallTrapAt: RVA 0x%lX - target decode FAILED\r\n", static_cast<unsigned long>(rva)); return false; }
     if (in.mnemonic != want) { Log("TryInstallTrapAt: RVA 0x%lX - decoded mnemonic 0x%lX != want 0x%lX\r\n", static_cast<unsigned long>(rva), static_cast<unsigned long>(in.mnemonic), static_cast<unsigned long>(want)); return false; }
     if (!InstallTrap(target, kind, in, ops, reinterpret_cast<uintptr_t>(mod))) { Log("TryInstallTrapAt: RVA 0x%lX - InstallTrap FAILED\r\n", static_cast<unsigned long>(rva)); return false; }
