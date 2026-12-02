@@ -11,7 +11,7 @@ init: syscall stub ready, continuing...
 init: cpuid done, before TlsAlloc
 init: before VirtualAlloc YMM shadow
 init: before InstallFmaHelper
-DirectVirtualProtect: addr=0000000005431000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: addr=0000000004DF1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
 init: before AddVectoredExceptionHandler
 hook counters: ipfpAvx=0 ipfpAvx2=0 gexsf=0
@@ -22,29 +22,29 @@ DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
 hooked import IsProcessorFeaturePresent
 main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
 PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
-PEB read: entry=000000015DE26000 (peb=000000000023E000 ldr=00007FF9696708A0 listFlink=0000000000694690 entry=0000000000694690)
+PEB read: entry=000000015DE26000 (peb=00000000003A1000 ldr=00007FF9696708A0 listFlink=0000000000654800 entry=0000000000654800)
 entry watch range: entry found via PEB LDR list at 000000015DE26000
 entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
 entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
 PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
-PEB read: entry=000000015DE26000 (peb=000000000023E000 ldr=00007FF9696708A0 listFlink=0000000000694690 entry=0000000000694690)
+PEB read: entry=000000015DE26000 (peb=00000000003A1000 ldr=00007FF9696708A0 listFlink=0000000000654800 entry=0000000000654800)
 entry watch range: entry found via PEB LDR list at 000000015DE26000
 entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
 entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
-entry watchpoint diag: tid=1120 rip=00007FF96957FBC0
-entry watchpoint diag: tid=6360 rip=00007FF969603314
-entry watchpoint diag: tid=4888 rip=00007FF969603314
-entry watchpoint diag: tid=7388 rip=00007FF969603314
-entry watchpoint diag: tid=7344 rip=00007FF9696015B4
+entry watchpoint diag: tid=5088 rip=00007FF96957FBC0
+entry watchpoint diag: tid=1684 rip=00007FF969603314
+entry watchpoint diag: tid=5792 rip=00007FF969603314
+entry watchpoint diag: tid=472 rip=00007FF969603314
+entry watchpoint diag: tid=7404 rip=00007FF9696015B4
 entry watchpoint diag: 5 thread(s), 0 with exe RIP, realEntry=0000000000000000
-entry watchpoint arm: tid=1120 rip=00007FF96957FBC0 armed
-entry watchpoint arm: tid=6360 rip=00007FF969603314 armed
-entry watchpoint arm: tid=4888 rip=00007FF969603314 armed
-entry watchpoint arm: tid=7388 rip=00007FF969603314 armed
-entry watchpoint arm: tid=7344 rip=00007FF9696015B4 armed
+entry watchpoint arm: tid=5088 rip=00007FF96957FBC0 armed
+entry watchpoint arm: tid=1684 rip=00007FF969603314 armed
+entry watchpoint arm: tid=5792 rip=00007FF969603314 armed
+entry watchpoint arm: tid=472 rip=00007FF969603314 armed
+entry watchpoint arm: tid=7404 rip=00007FF9696015B4 armed
 entry watchpoints armed: entry=000000015DE26000 watch=0000000140001000..0000000140002000 (5/5 thread(s))
 PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
-PEB read: entry=000000015DE26000 (peb=000000000023E000 ldr=00007FF9696708A0 listFlink=0000000000694690 entry=0000000000694690)
+PEB read: entry=000000015DE26000 (peb=00000000003A1000 ldr=00007FF9696708A0 listFlink=0000000000654800 entry=0000000000654800)
 entry watch range: entry found via PEB LDR list at 000000015DE26000
 entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
 entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
@@ -68,23 +68,14 @@ DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
 DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
 entry scan: entry region=000000015DE26000..000000015DE27000 (1 pages)
-scan module amd_fidelityfx_loader_dx12.dll @ 00007FF9616A0000
-DirectVirtualProtect: addr=00007FF9616A3080 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
-DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
-DirectVirtualProtect: addr=00007FF9616A3080 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
-DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
-hooked import IsProcessorFeaturePresent
-DetectAndInstallAt: CPUID pattern at RVA 0x22B8 but TryInstallTrapAt failed (nrf=51)
-DetectAndInstallAt: CPUID pattern at RVA 0x22FC but TryInstallTrapAt failed (nrf=51)
-DetectAndInstallAt: CPUID pattern at RVA 0x2400 but TryInstallTrapAt failed (nrf=51)
-DetectAndInstallAt: CPUID pattern at RVA 0x244A but TryInstallTrapAt failed (nrf=51)
-DetectAndInstallAt: CPUID pattern at RVA 0x246A but TryInstallTrapAt failed (nrf=51)
-trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
 DetectAndInstallAt: CPUID pattern at RVA 0x1B512A but TryInstallTrapAt failed (nrf=340460)
-scan module amd_ags_x64.dll @ 00007FF9490C0000
-DirectVirtualProtect: addr=00007FF9490DB080 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DetectAndInstallAt: CPUID pattern at RVA 0x28E8DE but TryInstallTrapAt failed (nrf=340460)
+entry scan: 256 decrypted page(s) trap-scanned
+DetectAndInstallAt: CPUID pattern at RVA 0x29A6BA but TryInstallTrapAt failed (nrf=340460)
+scan module amd_ags_x64.dll @ 00007FF953D80000
+DirectVirtualProtect: addr=00007FF953D9B080 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
-DirectVirtualProtect: addr=00007FF9490DB080 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: addr=00007FF953D9B080 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
 hooked import IsProcessorFeaturePresent
 DetectAndInstallAt: CPUID pattern at RVA 0x7FDA but TryInstallTrapAt failed (nrf=530)
@@ -94,10 +85,22 @@ DetectAndInstallAt: CPUID pattern at RVA 0x81B4 but TryInstallTrapAt failed (nrf
 DetectAndInstallAt: CPUID pattern at RVA 0x81EE but TryInstallTrapAt failed (nrf=530)
 DetectAndInstallAt: CPUID pattern at RVA 0x192F2 but TryInstallTrapAt failed (nrf=530)
 trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
-scan module DSTORAGE.dll @ 00007FF949080000
-DirectVirtualProtect: addr=00007FF9490A1258 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+scan module amd_fidelityfx_loader_dx12.dll @ 00007FF95A980000
+DirectVirtualProtect: addr=00007FF95A983080 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
-DirectVirtualProtect: addr=00007FF9490A1258 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: addr=00007FF95A983080 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+DetectAndInstallAt: CPUID pattern at RVA 0x22B8 but TryInstallTrapAt failed (nrf=51)
+DetectAndInstallAt: CPUID pattern at RVA 0x22FC but TryInstallTrapAt failed (nrf=51)
+DetectAndInstallAt: CPUID pattern at RVA 0x2400 but TryInstallTrapAt failed (nrf=51)
+DetectAndInstallAt: CPUID pattern at RVA 0x244A but TryInstallTrapAt failed (nrf=51)
+DetectAndInstallAt: CPUID pattern at RVA 0x246A but TryInstallTrapAt failed (nrf=51)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module DSTORAGE.dll @ 00007FF94FAB0000
+DirectVirtualProtect: addr=00007FF94FAD1258 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF94FAD1258 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
 hooked import IsProcessorFeaturePresent
 DetectAndInstallAt: CPUID pattern at RVA 0x153F2 but TryInstallTrapAt failed (nrf=562)
@@ -116,28 +119,47 @@ DetectAndInstallAt: CPUID pattern at RVA 0x166616 but TryInstallTrapAt failed (n
 DetectAndInstallAt: CPUID pattern at RVA 0x166664 but TryInstallTrapAt failed (nrf=3822)
 DetectAndInstallAt: CPUID pattern at RVA 0x16676E but TryInstallTrapAt failed (nrf=3822)
 trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
-scan module libxell.dll @ 00007FF948FE0000
-DirectVirtualProtect: addr=00007FF94903EAA8 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+scan module libxell.dll @ 00007FF9490C0000
+DirectVirtualProtect: addr=00007FF94911EAA8 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
-DirectVirtualProtect: addr=00007FF94903EAA8 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: addr=00007FF94911EAA8 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
 hooked import IsProcessorFeaturePresent
 DetectAndInstallAt: CPUID pattern at RVA 0x3CBC6 but TryInstallTrapAt failed (nrf=775)
 DetectAndInstallAt: CPUID pattern at RVA 0x3CC14 but TryInstallTrapAt failed (nrf=775)
 DetectAndInstallAt: CPUID pattern at RVA 0x3CD1E but TryInstallTrapAt failed (nrf=775)
 trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
-scan module upc_r2_loader64.dll @ 00007FF944B60000
-DirectVirtualProtect: addr=00007FF944BFB170 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
-DetectAndInstallAt: CPUID pattern at RVA 0x28E8DE but TryInstallTrapAt failed (nrf=340460)
+scan module libxess_fg.dll @ 00007FF946D50000
+DirectVirtualProtect: addr=00007FF948328FD8 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
-DirectVirtualProtect: addr=00007FF944BFB170 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: addr=00007FF948328FD8 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+DetectAndInstallAt: CPUID pattern at RVA 0x99A6E but TryInstallTrapAt failed (nrf=5877)
+DetectAndInstallAt: CPUID pattern at RVA 0x15D01A but TryInstallTrapAt failed (nrf=5877)
+DetectAndInstallAt: CPUID pattern at RVA 0x1FDDA6 but TryInstallTrapAt failed (nrf=5877)
+DetectAndInstallAt: CPUID pattern at RVA 0x1FDDF4 but TryInstallTrapAt failed (nrf=5877)
+DetectAndInstallAt: CPUID pattern at RVA 0x1FDEFE but TryInstallTrapAt failed (nrf=5877)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess.dll @ 00007FF91D020000
+DirectVirtualProtect: addr=00007FF921A31F20 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF921A31F20 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+DetectAndInstallAt: CPUID pattern at RVA 0x313416 but TryInstallTrapAt failed (nrf=10943)
+DetectAndInstallAt: CPUID pattern at RVA 0x313464 but TryInstallTrapAt failed (nrf=10943)
+DetectAndInstallAt: CPUID pattern at RVA 0x31356E but TryInstallTrapAt failed (nrf=10943)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module upc_r2_loader64.dll @ 00007FF948F70000
+DirectVirtualProtect: addr=00007FF94900B170 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF94900B170 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
 DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
 hooked import IsProcessorFeaturePresent
 DetectAndInstallAt: CPUID pattern at RVA 0x36FA but TryInstallTrapAt failed (nrf=2272)
 DetectAndInstallAt: CPUID pattern at RVA 0x373A but TryInstallTrapAt failed (nrf=2272)
-DetectAndInstallAt: CPUID pattern at RVA 0x29A6BA but TryInstallTrapAt failed (nrf=340460)
 DetectAndInstallAt: CPUID pattern at RVA 0x11A74 but TryInstallTrapAt failed (nrf=2272)
-entry scan: 256 decrypted page(s) trap-scanned
 DetectAndInstallAt: CPUID pattern at RVA 0x6D6C8 but TryInstallTrapAt failed (nrf=2272)
 DetectAndInstallAt: CPUID pattern at RVA 0x6D70C but TryInstallTrapAt failed (nrf=2272)
 DetectAndInstallAt: CPUID pattern at RVA 0x6D810 but TryInstallTrapAt failed (nrf=2272)
@@ -148,35 +170,13 @@ DetectAndInstallAt: CPUID pattern at RVA 0x8DCCE but TryInstallTrapAt failed (nr
 DetectAndInstallAt: CPUID pattern at RVA 0x8DD84 but TryInstallTrapAt failed (nrf=2272)
 DetectAndInstallAt: CPUID pattern at RVA 0x8DDA0 but TryInstallTrapAt failed (nrf=2272)
 trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
-scan module libxess_fg.dll @ 00007FF918610000
-DirectVirtualProtect: addr=00007FF919BE8FD8 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
-DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
-DirectVirtualProtect: addr=00007FF919BE8FD8 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
-DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
-hooked import IsProcessorFeaturePresent
-DetectAndInstallAt: CPUID pattern at RVA 0x99A6E but TryInstallTrapAt failed (nrf=5877)
-DetectAndInstallAt: CPUID pattern at RVA 0x15D01A but TryInstallTrapAt failed (nrf=5877)
-DetectAndInstallAt: CPUID pattern at RVA 0x1FDDA6 but TryInstallTrapAt failed (nrf=5877)
-DetectAndInstallAt: CPUID pattern at RVA 0x1FDDF4 but TryInstallTrapAt failed (nrf=5877)
-DetectAndInstallAt: CPUID pattern at RVA 0x1FDEFE but TryInstallTrapAt failed (nrf=5877)
-trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
-scan module libxess.dll @ 00007FF919C00000
-DirectVirtualProtect: addr=00007FF91E611F20 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
-DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
-DirectVirtualProtect: addr=00007FF91E611F20 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
-DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
-hooked import IsProcessorFeaturePresent
-DetectAndInstallAt: CPUID pattern at RVA 0x313416 but TryInstallTrapAt failed (nrf=10943)
-DetectAndInstallAt: CPUID pattern at RVA 0x313464 but TryInstallTrapAt failed (nrf=10943)
-DetectAndInstallAt: CPUID pattern at RVA 0x31356E but TryInstallTrapAt failed (nrf=10943)
-trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
-scan module Steam64.dll @ 00007FF955DB0000
+scan module Steam64.dll @ 00007FF957980000
 trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
 scan module voices38.dll @ 000000003B400000
 module voices38.dll looks packed; incremental scan armed
-scan module dbdata.dll @ 00007FF953C80000
-trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
 DetectAndInstallAt: CPUID pattern at RVA 0xC0FEE but TryInstallTrapAt failed (nrf=614)
+scan module dbdata.dll @ 00007FF955DB0000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
 DetectAndInstallAt: CPUID pattern at RVA 0x1C06E2 but TryInstallTrapAt failed (nrf=614)
 DetectAndInstallAt: CPUID pattern at RVA 0x1CD628 but TryInstallTrapAt failed (nrf=614)
 DetectAndInstallAt: CPUID pattern at RVA 0x23679A but TryInstallTrapAt failed (nrf=614)
@@ -254,3 +254,5 @@ DetectAndInstallAt: CPUID pattern at RVA 0x68731E but TryInstallTrapAt failed (n
 DetectAndInstallAt: CPUID pattern at RVA 0x687452 but TryInstallTrapAt failed (nrf=340460)
 DetectAndInstallAt: CPUID pattern at RVA 0x68747E but TryInstallTrapAt failed (nrf=340460)
 DetectAndInstallAt: CPUID pattern at RVA 0x6E10E8 but TryInstallTrapAt failed (nrf=340460)
+DetectAndInstallAt: CPUID pattern at RVA 0x804D66 but TryInstallTrapAt failed (nrf=340460)
+DetectAndInstallAt: CPUID pattern at RVA 0x809A9E but TryInstallTrapAt failed (nrf=340460)
