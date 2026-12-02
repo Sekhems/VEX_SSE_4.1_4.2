@@ -1,0 +1,72 @@
+RuntimeCompatJIT init: host SSE4.2=1
+direct syscall: NtProtectVirtualMemory syscall stub built (num=117, using self-built stub)
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+[err 126] could not install software FMA helper in runtime memory
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005421000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: syscall status=0x80000002 oldProt=0x0 base_after=0000000005421000 len_after=4096
