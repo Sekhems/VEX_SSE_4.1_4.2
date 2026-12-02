@@ -4906,7 +4906,7 @@ static void DetectAndInstallAt(const uint8_t* b, size_t k, size_t secLen, DWORD 
 // covered by PE module scanning. The VM interpreter itself uses native CPUID
 // to query real CPU features - trapping those lets us spoof AVX2.
 static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
-                                    size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+                                    size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) {
     nCpuid = nXgetbv = nTz = nLz = 0;
     size_t scanned = 0;
     const size_t maxPages = 512;  // cap at 512 pages (2 MiB)
@@ -4922,13 +4922,13 @@ static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
         if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi, sizeof(mbi))) continue;
         if (mbi.State != MEM_COMMIT) continue;
         // Skip pages that are not readable (PAGE_NOACCESS, PAGE_GUARD, etc.)
-        if (!(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
+        if (!(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE)) || (mbi.Protect & PAGE_GUARD)) continue;
         const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
         // Check if page looks like code - wrap in SEH to catch any access violation
         bool codeLike = false;
         __try {
             codeLike = LooksLikeCode(page, 0x1000);
-        } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
             continue;
         }
         if (!codeLike) continue;
@@ -4961,7 +4961,7 @@ static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
 // and install traps. VMProtect decompresses its VM interpreter into VirtualAlloc regions that
 // are not near the entry point or the MEM_IMAGE image. This enumerates the entire process
 // address space and scans every committed private region that looks like code.
-static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) {
     nCpuid = nXgetbv = nTz = nLz = 0;
     size_t scanned = 0;
     // Enumerate from low memory to high
@@ -4995,13 +4995,13 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
             if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi2, sizeof(mbi2))) continue;
             if (mbi2.State != MEM_COMMIT) continue;
             // Skip pages that are not readable
-            if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
+            if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE)) || (mbi2.Protect & PAGE_GUARD)) continue;
             const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
             // Check if page looks like code - wrap in SEH to catch any access violation
             bool codeLike = false;
             __try {
                 codeLike = LooksLikeCode(page, 0x1000);
-            } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
                 continue;
             }
             if (!codeLike) continue;
@@ -5019,7 +5019,7 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
                     DetectAndInstallAt(page, k, 0x1000, pageRva, reinterpret_cast<HMODULE>(regionStart),
                                       nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
                 }
-            } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
                 // Page was freed/reprotected mid-scan - skip it
                 continue;
             }
