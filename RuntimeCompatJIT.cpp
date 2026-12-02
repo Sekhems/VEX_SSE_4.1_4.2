@@ -4921,9 +4921,17 @@ static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi, sizeof(mbi))) continue;
         if (mbi.State != MEM_COMMIT) continue;
+        // Skip pages that are not readable (PAGE_NOACCESS, PAGE_GUARD, etc.)
+        if (!(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
         const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
-        // Check if page looks like code
-        if (!LooksLikeCode(page, 0x1000)) continue;
+        // Check if page looks like code - wrap in SEH to catch any access violation
+        bool codeLike = false;
+        __try {
+            codeLike = LooksLikeCode(page, 0x1000);
+        } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            continue;
+        }
+        if (!codeLike) continue;
 
         // Check if already scanned
         AcquireSRWLockExclusive(&g_trapLock);
@@ -4982,8 +4990,21 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
 
         for (size_t pg = 0; pg < pagesToScan; ++pg) {
             const uintptr_t pageAddr = regionStart + pg * 0x1000;
+            // Re-check memory state - region may have been freed since VirtualQuery
+            MEMORY_BASIC_INFORMATION mbi2{};
+            if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi2, sizeof(mbi2))) continue;
+            if (mbi2.State != MEM_COMMIT) continue;
+            // Skip pages that are not readable
+            if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
             const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
-            if (!LooksLikeCode(page, 0x1000)) continue;
+            // Check if page looks like code - wrap in SEH to catch any access violation
+            bool codeLike = false;
+            __try {
+                codeLike = LooksLikeCode(page, 0x1000);
+            } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                continue;
+            }
+            if (!codeLike) continue;
 
             AcquireSRWLockExclusive(&g_trapLock);
             const bool done = g_scannedPages.count(pageAddr) != 0;
@@ -4993,9 +5014,14 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
 
             const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
             size_t pgCpuid = 0, pgXgetbv = 0, pgTz = 0, pgLz = 0;
-            for (size_t k = 3; k < 0x1000; ++k) {
-                DetectAndInstallAt(page, k, 0x1000, pageRva, reinterpret_cast<HMODULE>(regionStart),
-                                  nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            __try {
+                for (size_t k = 3; k < 0x1000; ++k) {
+                    DetectAndInstallAt(page, k, 0x1000, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                }
+            } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                // Page was freed/reprotected mid-scan - skip it
+                continue;
             }
             nCpuid += pgCpuid;
             nXgetbv += pgXgetbv;
