@@ -4916,6 +4916,10 @@ static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
 
     for (size_t pg = 0; pg < pagesToScan; ++pg) {
         const uintptr_t pageAddr = regionStart + pg * 0x1000;
+        // Check memory region state before reading - uncommitted pages will crash
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi, sizeof(mbi))) continue;
+        if (mbi.State != MEM_COMMIT) continue;
         const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
         // Check if page looks like code
         if (!LooksLikeCode(page, 0x1000)) continue;
