@@ -1,0 +1,128 @@
+RuntimeCompatJIT init: host SSE4.2=1
+FindNtPV: export RVA=0x160050 stubAddr=00007FF969600050 first3=4C 8B D1
+FindNtPV: export NOT detoured, scanning directly
+FindNtPV: export stub first 32 bytes: 4C 8B D1 B8 50 00 00 00 F6 04 25 08 03 FE 7F 01
+FindNtPV: export stub bytes 16-31: 75 03 0F 05 C3 CD 2E C3 0F 1F 84 00 00 00 00 00
+FindNtPV: mov r10,rcx + B8 detected, num=80, using original stub directly
+direct syscall: original stub found at 00007FF969600050 but tail bytes invalid (F6 04 25), falling back to self-built
+direct syscall: VirtualAlloc returned 0000000000180000 for self-built stub
+direct syscall: NtProtectVirtualMemory syscall stub built (num=80, using self-built stub)
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053F1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+init: before AddVectoredExceptionHandler
+DirectVirtualProtect: addr=000000015D011EA0 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+DirectVirtualProtect: addr=000000015D011EA0 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=000000000029D000 ldr=00007FF9696708A0 listFlink=0000000000544690 entry=0000000000544690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=000000000029D000 ldr=00007FF9696708A0 listFlink=0000000000544690 entry=0000000000544690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry watchpoint diag: tid=5660 rip=00007FF96957FBC0
+entry watchpoint diag: tid=2864 rip=00007FF969603314
+entry watchpoint diag: tid=7920 rip=00007FF969603314
+entry watchpoint diag: tid=6896 rip=00007FF969603314
+entry watchpoint diag: tid=4156 rip=00007FF9696015B4
+entry watchpoint diag: 5 thread(s), 0 with exe RIP, realEntry=0000000000000000
+entry watchpoint arm: tid=5660 rip=00007FF96957FBC0 armed
+entry watchpoint arm: tid=2864 rip=00007FF969603314 armed
+entry watchpoint arm: tid=7920 rip=00007FF969603314 armed
+entry watchpoint arm: tid=6896 rip=00007FF969603314 armed
+entry watchpoint arm: tid=4156 rip=00007FF9696015B4 armed
+entry watchpoints armed: entry=000000015DE26000 watch=0000000140001000..0000000140002000 (5/5 thread(s))
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=000000000029D000 ldr=00007FF9696708A0 listFlink=0000000000544690 entry=0000000000544690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x80
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x80
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x80 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+entry trap (0xCC) installed at 000000015DE26000
+DirectVirtualProtect: addr=00007FF966DE6260 size=16 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x20
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x20
+DirectVirtualProtect: addr=00007FF966DE6260 size=16 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+inline hook: kernelbase!IsProcessorFeaturePresent
+entry scan: 257 decrypted page(s) trap-scanned
+entry watchpoints (DR0/DR2/DR3) disarmed
+scan module amd_fidelityfx_loader_dx12.dll @ 00007FF9616A0000
+DirectVirtualProtect: addr=00007FF9616A3080 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF9616A3080 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module amd_ags_x64.dll @ 00007FF94FB00000
+DirectVirtualProtect: addr=00007FF94FB1B080 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF94FB1B080 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module DSTORAGE.dll @ 00007FF94FAC0000
+DirectVirtualProtect: addr=00007FF94FAE1258 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF94FAE1258 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxell.dll @ 00007FF949CB0000
+DirectVirtualProtect: addr=00007FF949D0EAA8 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF949D0EAA8 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module GFSDK_Aftermath_Lib.x64.dll @ 00007FF927590000
+DirectVirtualProtect: addr=00007FF92770A1C0 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF92770A1C0 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module upc_r2_loader64.dll @ 00007FF946C10000
+DirectVirtualProtect: addr=00007FF946CAB170 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF946CAB170 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess_fg.dll @ 00007FF918730000
+DirectVirtualProtect: addr=00007FF919D08FD8 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF919D08FD8 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+entry scan: 256 decrypted page(s) trap-scanned
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess.dll @ 00007FF919D20000
+DirectVirtualProtect: addr=00007FF91E731F20 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x2
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x2
+DirectVirtualProtect: addr=00007FF91E731F20 size=8 prot=0x2 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module Steam64.dll @ 00007FF955DB0000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module voices38.dll @ 000000003B400000
+module voices38.dll looks packed; incremental scan armed
+scan module dbdata.dll @ 00007FF953C80000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
