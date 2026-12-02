@@ -297,10 +297,10 @@ static bool BuildVpSyscallStub() noexcept {
 static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
     HANDLE hProc = GetCurrentProcess();
     MEMORY_BASIC_INFORMATION mbi{};
-    DWORD vqStatus = VirtualQuery(lpAddr, &mbi, sizeof(mbi));
+    SIZE_T vqStatus = VirtualQuery(lpAddr, &mbi, sizeof(mbi));
     Log("DirectVirtualProtect: addr=%p size=%zu prot=0x%lX hProc=%p stub=%p vqStatus=%lu mbiType=%lu mbiProt=0x%lX\r\n",
         lpAddr, dwSize, static_cast<unsigned long>(flNewProtect), hProc, g_vpStub,
-        static_cast<unsigned long>(vqStatus), static_cast<unsigned long>(mbi.Type), static_cast<unsigned long>(mbi.Protect));
+        static_cast<unsigned long>(static_cast<DWORD>(vqStatus)), static_cast<unsigned long>(mbi.Type), static_cast<unsigned long>(mbi.Protect));
     PVOID base = lpAddr;
     ULONG len = static_cast<ULONG>(dwSize);
     ULONG newProt = flNewProtect;
@@ -4894,6 +4894,11 @@ static bool TryInstallTrapDecodeOnly(HMODULE mod, uint32_t rva,
     else if (kind == kTrapTzcnt) ++nTz; else ++nLz;
     return true;
 }
+
+// Forward declaration: DetectAndInstallAt is defined later in this file.
+static void DetectAndInstallAt(const uint8_t* b, size_t k, size_t secLen, DWORD pageRva, HMODULE mod,
+    const IMAGE_RUNTIME_FUNCTION_ENTRY* rf, size_t nrf,
+    size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept;
 
 // Scan a raw memory region (not a PE module) for native CPUID/XGETBV/TZCNT/LZCNT
 // instructions and install traps. Used for VMProtect stub regions that are not
