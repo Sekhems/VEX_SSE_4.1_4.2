@@ -4923,7 +4923,14 @@ static void DetectAndInstallAt(const uint8_t* b, size_t k, size_t secLen, DWORD 
         const DWORD rva = pageRva + static_cast<uint32_t>(st);
         if (nrf > 0) {
             if (TryInstallTrapAt(mod, rf, nrf, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
-            else if (kind == kTrapCpuid) Log("DetectAndInstallAt: CPUID pattern at RVA 0x%lX but TryInstallTrapAt failed (nrf=%zu)\r\n", static_cast<unsigned long>(rva), nrf);
+            else {
+                // TryInstallTrapAt requires the pattern to be at an instruction boundary within
+                // a RUNTIME_FUNCTION. Many 0F A2 patterns are false positives (bytes inside other
+                // instructions). Fallback: if Zydis decodes the bytes at rva as the target
+                // instruction, install the trap regardless of RUNTIME_FUNCTION bounds.
+                if (TryInstallTrapDecodeOnly(mod, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+                else if (kind == kTrapCpuid) Log("DetectAndInstallAt: CPUID pattern at RVA 0x%lX - both TryInstallTrapAt and DecodeOnly failed (nrf=%zu)\r\n", static_cast<unsigned long>(rva), nrf);
+            }
         } else {
             // No exception directory (.pdata missing/obfuscated): install via decode-only verification.
             if (TryInstallTrapDecodeOnly(mod, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
