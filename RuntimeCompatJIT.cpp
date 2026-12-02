@@ -4921,9 +4921,11 @@ static void DetectAndInstallAt(const uint8_t* b, size_t k, size_t secLen, DWORD 
         const DWORD rva = pageRva + static_cast<uint32_t>(st);
         if (nrf > 0) {
             if (TryInstallTrapAt(mod, rf, nrf, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+            else if (kind == kTrapCpuid) Log("DetectAndInstallAt: CPUID pattern at RVA 0x%lX but TryInstallTrapAt failed (nrf=%zu)\r\n", static_cast<unsigned long>(rva), nrf);
         } else {
             // No exception directory (.pdata missing/obfuscated): install via decode-only verification.
             if (TryInstallTrapDecodeOnly(mod, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+            else if (kind == kTrapCpuid) Log("DetectAndInstallAt: CPUID pattern at RVA 0x%lX but TryInstallTrapDecodeOnly failed\r\n", static_cast<unsigned long>(rva));
         }
     }
 }
@@ -5537,6 +5539,10 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
             if (entryPage >= imageEnd || entryPage < baseAddr) {
                 // Entry is in a separate region: scan pages in the entry region directly.
                 const uintptr_t regionEnd = ResolveRegionAround(entryPage);
+                Log("entry scan: entry region=%p..%p (%zu pages)\r\n",
+                    reinterpret_cast<void*>(entryPage & ~static_cast<uintptr_t>(0xFFF)),
+                    reinterpret_cast<void*>(regionEnd),
+                    (regionEnd - (entryPage & ~static_cast<uintptr_t>(0xFFF))) / 0x1000);
                 uintptr_t regionStart = entryPage & ~static_cast<uintptr_t>(0xFFF);
                 if (regionEnd > regionStart) {
                     const uintptr_t nPages = (regionEnd - regionStart) / 0x1000;
