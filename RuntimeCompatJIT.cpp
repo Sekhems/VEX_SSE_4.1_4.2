@@ -4940,13 +4940,34 @@ static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
         ReleaseSRWLockExclusive(&g_trapLock);
         if (done) continue;
 
-        // Scan this page using the same pattern detection, but with decode-only
-        // install (no .pdata for raw regions).
+        // Scan this page using fast pattern search + decode-only install.
         const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
         size_t pgCpuid = 0, pgXgetbv = 0, pgTz = 0, pgLz = 0;
-        for (size_t k = 3; k < 0x1000; ++k) {
-            DetectAndInstallAt(page, k, 0x1000, pageRva, reinterpret_cast<HMODULE>(regionStart),
-                              nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+        __try {
+            const uint8_t* p = page;
+            const size_t pageSz = 0x1000;
+            for (size_t k = 3; k + 1 < pageSz; ++k) {
+                if (p[k] == 0x0F && p[k + 1] == 0xA2)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            }
+            for (size_t k = 3; k + 2 < pageSz; ++k) {
+                if (p[k] == 0x0F && p[k + 1] == 0x01 && p[k + 2] == 0xD0)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            }
+            for (size_t k = 3; k + 2 < pageSz; ++k) {
+                if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBC)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            }
+            for (size_t k = 3; k + 2 < pageSz; ++k) {
+                if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBD)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            }
+        } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            continue;
         }
         nCpuid += pgCpuid;
         nXgetbv += pgXgetbv;
@@ -5021,9 +5042,38 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
             const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
             size_t pgCpuid = 0, pgXgetbv = 0, pgTz = 0, pgLz = 0;
             __try {
-                for (size_t k = 3; k < 0x1000; ++k) {
-                    DetectAndInstallAt(page, k, 0x1000, pageRva, reinterpret_cast<HMODULE>(regionStart),
-                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                // Fast pattern search: use memchr to find 0x0F bytes, then check for
+                // CPUID (0F A2), XGETBV (0F 01 D0), TZCNT (F3 0F BC), LZCNT (F3 0F BD).
+                // Only call DetectAndInstallAt at actual pattern hits, not every byte.
+                const uint8_t* p = page;
+                const size_t pageSz = 0x1000;
+                // CPUID: 0F A2
+                for (size_t k = 3; k + 1 < pageSz; ++k) {
+                    if (p[k] == 0x0F && p[k + 1] == 0xA2) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
+                }
+                // XGETBV: 0F 01 D0
+                for (size_t k = 3; k + 2 < pageSz; ++k) {
+                    if (p[k] == 0x0F && p[k + 1] == 0x01 && p[k + 2] == 0xD0) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
+                }
+                // TZCNT: F3 0F BC
+                for (size_t k = 3; k + 2 < pageSz; ++k) {
+                    if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBC) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
+                }
+                // LZCNT: F3 0F BD
+                for (size_t k = 3; k + 2 < pageSz; ++k) {
+                    if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBD) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
                 }
             } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
                 // Page was freed/reprotected mid-scan - skip it
@@ -5730,21 +5780,6 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
                     vmScanned, vmCpuid, vmXgetbv, vmTz, vmLz);
             else
                 Log("VM stub scan: %zu page(s), no traps found\r\n", vmScanned);
-
-            // VMProtect VM interpreter: scan executable MEM_PRIVATE regions for native CPUID/XGETBV.
-            // Do this immediately in RunEntryScan (before the game checks CPUID) - now optimized
-            // to only executable regions, so it's fast enough to not block the game.
-            if (!g_allPrivateScanned) {
-                Log("ALL private regions scan: starting (executable only) from entry\r\n");
-                size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
-                const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
-                g_allPrivateScanned = 1;
-                if (allCpuid + allXgetbv + allTz + allLz > 0)
-                    Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
-                        allScanned, allCpuid, allXgetbv, allTz, allLz);
-                else
-                    Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
-            }
 
             // Also scan the standard image region (the packer stub's own code may contain traps).
             scanned += ScanDecryptedPages(exe, 256);
