@@ -306,10 +306,28 @@ static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtec
     ULONG newProt = flNewProtect;
     ULONG oldProt = 0;
 
-    // First try: call NtProtectVirtualMemory via GetProcAddress.
-    // FindNtPV logs confirmed the export is NOT detoured, so this should
-    // work directly. The GetProcAddress call itself is not hooked by the
-    // packer, so we get the real ntdll function.
+    // Method 1: kernel32!VirtualProtect (standard Windows API).
+    // The packer hooks the SSDT, so direct syscalls fail with STATUS_OBJECT_TYPE_MISMATCH.
+    // kernel32!VirtualProtect might go through a different code path or the packer
+    // might not have hooked it at the kernel32 level.
+    static auto fnVP = reinterpret_cast<BOOL (WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD)>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "VirtualProtect"));
+    if (fnVP) {
+        DWORD oldProt32 = 0;
+        BOOL result = fnVP(lpAddr, dwSize, flNewProtect, &oldProt32);
+        Log("DirectVirtualProtect: kernel32!VirtualProtect result=%d oldProt=0x%lX\r\n",
+            result, static_cast<unsigned long>(oldProt32));
+        if (result) {
+            if (lpflOldProtect) *lpflOldProtect = oldProt32;
+            return TRUE;
+        }
+        Log("DirectVirtualProtect: kernel32!VirtualProtect failed, trying ntdll export\r\n");
+    } else {
+        Log("DirectVirtualProtect: kernel32!VirtualProtect not found\r\n");
+    }
+
+    // Method 2: call NtProtectVirtualMemory via GetProcAddress.
+    // The export is NOT detoured, but the SSDT is hooked so this may still fail.
     static auto fnNtPV = reinterpret_cast<NtPV_t>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtProtectVirtualMemory"));
     if (fnNtPV) {
         Log("DirectVirtualProtect: trying via GetProcAddress export at %p\r\n", (void*)fnNtPV);
@@ -325,7 +343,7 @@ static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtec
         Log("DirectVirtualProtect: GetProcAddress failed for NtProtectVirtualMemory\r\n");
     }
 
-    // Fallback: use our syscall stub
+    // Method 3: use our syscall stub (num=80, no test/jne prefix)
     if (!g_vpStub) { Log("DirectVirtualProtect: stub not built\r\n"); return FALSE; }
     auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
     LONG status = stub(hProc, &base, &len, newProt, &oldProt);
