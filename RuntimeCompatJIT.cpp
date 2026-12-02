@@ -4595,6 +4595,7 @@ volatile LONG g_entryWatchArmed = 0;   // DR0 (entry execute) + DR2/DR3 (.text w
 volatile LONG g_pageProtectionActive = 0;  // image .text pages protected as EXECUTE_READ; writes AV -> per-page DR2 scan
 uintptr_t g_pageWriteTrapPage = 0;     // page armed with the per-page DR2 write trap (current thread)
 volatile LONG g_pageWriteTrapArmed = 0;// per-page DR2 write trap is armed (distinguishes it from the entry watchpoint DR2)
+volatile LONG g_allPrivateScanned = 0;  // one-time MEM_PRIVATE region scan completed in WorkerMain
 uintptr_t g_watchAddr = 0;             // current leading watchpoint page (diagnostics)
 uintptr_t g_watchEnd = 0;              // one past the last executable page (watchpoint limit)
 uintptr_t g_watchEntry = 0;            // exe entry used for DR0 (header-independent)
@@ -4959,7 +4960,9 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
     for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
-            cursor += 0x1000;
+            // VirtualQuery fails on unmapped memory. Jump forward by 1 MiB instead of
+            // 0x1000 to avoid extremely slow iteration through large unmapped gaps.
+            cursor += 0x100000;
             continue;
         }
         if (mbi.State != MEM_COMMIT) {
@@ -5696,17 +5699,6 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
             else
                 Log("VM stub scan: %zu page(s), no traps found\r\n", vmScanned);
 
-            // VMProtect decompresses its VM interpreter into VirtualAlloc MEM_PRIVATE regions
-            // that are not near the entry point. Scan ALL committed private regions to find
-            // native CPUID/XGETBV instructions in the VM stub.
-            size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
-            const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
-            if (allCpuid + allXgetbv + allTz + allLz > 0)
-                Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
-                    allScanned, allCpuid, allXgetbv, allTz, allLz);
-            else
-                Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
-
             // Also scan the standard image region (the packer stub's own code may contain traps).
             scanned += ScanDecryptedPages(exe, 256);
         } catch (...) {}
@@ -6237,6 +6229,18 @@ static DWORD WINAPI WorkerMain(LPVOID) {
         const DWORD elapsed = GetTickCount() - start;
         if (elapsed < 180000) ScanDecryptedPages(exe, 16);      // packed exe: trap-scan pages as they decrypt
 		if (g_prescan && !prescanned && (g_prescanPending || ModuleCodeLooksReady(exe))) { prescanned = true; PrescanModule(exe); }
+        // VMProtect VM interpreter: one-time scan of all MEM_PRIVATE regions for native CPUID/XGETBV.
+        // Done in the worker thread (not RunEntryScan) to avoid blocking the game.
+        if (!g_allPrivateScanned) {
+            size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
+            const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
+            g_allPrivateScanned = 1;
+            if (allCpuid + allXgetbv + allTz + allLz > 0)
+                Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                    allScanned, allCpuid, allXgetbv, allTz, allLz);
+            else
+                Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
+        }
         if (g_scanModules) { DrainModuleQueue(); DrainPackedModules(); }
         if (elapsed - lastSlowDump >= 10000) { lastSlowDump = elapsed; DumpSlowSites(); }
         if (elapsed - lastBoost >= 1000) { lastBoost = elapsed; BoostAudioThreads(); }
