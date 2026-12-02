@@ -1,0 +1,148 @@
+RuntimeCompatJIT init: host SSE4.2=1
+FindNtPV: export RVA=0x160050 stubAddr=00007FF969600050 first3=4C 8B D1
+FindNtPV: export NOT detoured, scanning directly
+FindNtPV: export stub first 32 bytes: 4C 8B D1 B8 50 00 00 00 F6 04 25 08 03 FE 7F 01
+FindNtPV: export stub bytes 16-31: 75 03 0F 05 C3 CD 2E C3 0F 1F 84 00 00 00 00 00
+FindNtPV: mov r10,rcx + B8 detected, num=80, using original stub directly
+direct syscall: original stub found at 00007FF969600050 but tail bytes invalid (F6 04 25), falling back to self-built
+direct syscall: VirtualAlloc returned 0000000000180000 for self-built stub
+direct syscall: NtProtectVirtualMemory syscall stub built (num=80, using self-built stub)
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053D1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+init: before AddVectoredExceptionHandler
+hook counters: ipfpAvx=0 ipfpAvx2=0 gexsf=0
+DirectVirtualProtect: addr=000000015D011EA0 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+DirectVirtualProtect: addr=000000015D011EA0 size=8 prot=0x4 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x4
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x4
+hooked import IsProcessorFeaturePresent
+main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000245000 ldr=00007FF9696708A0 listFlink=00000000005B4690 entry=00000000005B4690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000245000 ldr=00007FF9696708A0 listFlink=00000000005B4690 entry=00000000005B4690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry watchpoint diag: tid=6760 rip=00007FF96957FBC0
+entry watchpoint diag: tid=5972 rip=00007FF969603314
+entry watchpoint diag: tid=4368 rip=00007FF969603314
+entry watchpoint diag: tid=3000 rip=00007FF969603314
+entry watchpoint diag: tid=7084 rip=00007FF9696015B4
+entry watchpoint diag: 5 thread(s), 0 with exe RIP, realEntry=0000000000000000
+entry watchpoint arm: tid=6760 rip=00007FF96957FBC0 armed
+entry watchpoint arm: tid=5972 rip=00007FF969603314 armed
+entry watchpoint arm: tid=4368 rip=00007FF969603314 armed
+entry watchpoint arm: tid=3000 rip=00007FF969603314 armed
+entry watchpoint arm: tid=7084 rip=00007FF9696015B4 armed
+entry watchpoints armed: entry=000000015DE26000 watch=0000000140001000..0000000140002000 (5/5 thread(s))
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000245000 ldr=00007FF9696708A0 listFlink=00000000005B4690 entry=00000000005B4690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x80
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x80
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x80 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+entry trap (0xCC) installed at 000000015DE26000
+TryInstallTrapAt: RVA 0x16337 - walk ended at 0x40016338 (not instruction boundary)
+TryInstallTrapAt: RVA 0x238CC - walk ended at 0x400238CE (not instruction boundary)
+TryInstallTrapAt: RVA 0x23AA2 - walk ended at 0x40023AA6 (not instruction boundary)
+TryInstallTrapAt: RVA 0x23AC6 - walk ended at 0x40023AC7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x23B5C - walk ended at 0x40023B5F (not instruction boundary)
+TryInstallTrapAt: RVA 0x3F57B - decoded mnemonic 0x1B4 != want 0x324
+TryInstallTrapAt: RVA 0x3FA91 - walk ended at 0x4003FA93 (not instruction boundary)
+TryInstallTrapAt: RVA 0x3FDAB - walk ended at 0x4003FDAF (not instruction boundary)
+TryInstallTrapAt: RVA 0x3FF0B - walk ended at 0x4003FF0F (not instruction boundary)
+DirectVirtualProtect: addr=00007FF966DE6260 size=16 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x20
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x20
+DirectVirtualProtect: addr=00007FF966DE6260 size=16 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+inline hook: kernelbase!IsProcessorFeaturePresent
+entry scan: entry region=000000015DE26000..000000015DE27000 (1 pages)
+VM stub scan: 0 page(s), no traps found
+TryInstallTrapAt: RVA 0xF6FCA - walk ended at 0x400F6FCF (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0xF6FCA - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+TryInstallTrapAt: RVA 0x127F02 - walk ended at 0x40127F05 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x127F02 - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+TryInstallTrapAt: RVA 0x16A3E3 >= EndAddress 0x16A0A3 (Begin=0x169F20)
+TryInstallTrapAt: RVA 0x16A4F2 >= EndAddress 0x16A0A3 (Begin=0x169F20)
+TryInstallTrapAt: RVA 0x1716A6 - walk ended at 0x401716A8 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171A50 - decoded mnemonic 0x6B != want 0x324
+TryInstallTrapAt: RVA 0x171AB0 - walk ended at 0x40171AB1 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171BD2 - decoded mnemonic 0x299 != want 0x324
+TryInstallTrapAt: RVA 0x171D2E - walk ended at 0x40171D30 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171F70 - walk ended at 0x40171F75 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171402 - walk ended at 0x40171403 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1891D5 - walk ended at 0x401891D6 (not instruction boundary)
+entry scan: 257 decrypted page(s) trap-scanned
+entry watchpoints (DR0/DR2/DR3) disarmed
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+DirectVirtualProtect: addr=000000015DE26000 size=1 prot=0x40 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=16777216 mbiProt=0x40
+DirectVirtualProtect: kernel32!VirtualProtect result=1 oldProt=0x40
+entry scan: entry region=000000015DE26000..000000015DE27000 (1 pages)
+VM stub scan: 0 page(s), no traps found
+TryInstallTrapAt: RVA 0x1A261F - walk ended at 0x401A2623 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A2761 - walk ended at 0x401A2764 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A28A3 - walk ended at 0x401A28A7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A29E5 - walk ended at 0x401A29E7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A2B1F >= EndAddress 0x1A2AF4 (Begin=0x1A29E0)
+TryInstallTrapAt: RVA 0x1B512A - walk ended at 0x401B512D (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x1B512A - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+CRASH code=0x80000001 rip=00007FF947BF0D70 RuCoJIT.dll+0x20D70 bytes: 41 0F B6 0C 18 84 C9 74 22 8D 81 34 FF FF FF 3C 
+  instruction: movzx
+TryInstallTrapAt: RVA 0x1C8468 - walk ended at 0x401C846C (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C84D2 - walk ended at 0x401C84D6 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C95A0 - walk ended at 0x401C95A8 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C966E - walk ended at 0x401C9670 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C97C4 - walk ended at 0x401C97C8 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C99CC - walk ended at 0x401C99D1 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1CA1CE - walk ended at 0x401CA1D0 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1CA2FA - walk ended at 0x401CA2FD (not instruction boundary)
+TryInstallTrapAt: RVA 0x234798 - walk ended at 0x4023479B (not instruction boundary)
+TryInstallTrapAt: RVA 0x23486E >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234A50 >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234C00 >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234C60 >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234DA6 >= EndAddress 0x234D82 (Begin=0x234CC0)
+TryInstallTrapAt: RVA 0x238369 >= EndAddress 0x238337 (Begin=0x238300)
+TryInstallTrapAt: RVA 0x2533AE - walk ended at 0x402533B1 (not instruction boundary)
+TryInstallTrapAt: RVA 0x254962 - walk ended at 0x40254963 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2549C4 - walk ended at 0x402549CB (not instruction boundary)
+TryInstallTrapAt: RVA 0x254A20 - walk ended at 0x40254A23 (not instruction boundary)
+TryInstallTrapAt: RVA 0x26811C - decoded mnemonic 0x6B != want 0x324
+TryInstallTrapAt: RVA 0x26832E - walk ended at 0x4026832F (not instruction boundary)
+TryInstallTrapAt: RVA 0x268756 - decoded mnemonic 0x1B4 != want 0x324
+TryInstallTrapAt: RVA 0x26D11D - walk ended at 0x4026D11E (not instruction boundary)
+TryInstallTrapAt: RVA 0x286C34 - walk ended at 0x40286C37 (not instruction boundary)
+TryInstallTrapAt: RVA 0x286D36 - walk ended at 0x40286D37 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2883B0 - decoded mnemonic 0x6EB != want 0x324
+TryInstallTrapAt: RVA 0x28843A - walk ended at 0x4028843E (not instruction boundary)
+TryInstallTrapAt: RVA 0x288484 - walk ended at 0x40288486 (not instruction boundary)
+TryInstallTrapAt: RVA 0x288546 - decoded mnemonic 0x47 != want 0x324
+TryInstallTrapAt: RVA 0x2885A4 - decoded mnemonic 0x9 != want 0x324
+TryInstallTrapAt: RVA 0x288650 - decoded mnemonic 0x299 != want 0x324
+TryInstallTrapAt: RVA 0x288714 - walk ended at 0x40288716 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2887A0 - decoded mnemonic 0x6B != want 0x324
+TryInstallTrapAt: RVA 0x288F26 - walk ended at 0x40288F29 (not instruction boundary)
+TryInstallTrapAt: RVA 0x288FA4 - walk ended at 0x40288FA7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x28929A - walk ended at 0x4028929C (not instruction boundary)
+TryInstallTrapAt: RVA 0x289360 - walk ended at 0x40289364 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2893E6 - walk ended at 0x402893E7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x289470 - walk ended at 0x40289472 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2894D6 - walk ended at 0x402894D7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x28955A - walk ended at 0x4028955E (not instruction boundary)
+TryInstallTrapAt: RVA 0x28E8DE - walk ended at 0x4028E8E1 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x28E8DE - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+TryInstallTrapAt: RVA 0x29A6BA - decoded mnemonic 0x47 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x29A6BA - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+entry scan: 256 decrypted page(s) trap-scanned
