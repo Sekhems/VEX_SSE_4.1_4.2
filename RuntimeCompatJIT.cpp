@@ -5658,14 +5658,22 @@ static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static IPFP_t g_realIpfp = nullptr;
 static GEXSF_t g_realGexsf = nullptr;
 static BOOL WINAPI Hook_IsProcessorFeaturePresent(DWORD f) {
+    BOOL result;
     if (g_spoofMode != 0) {                              // consistent with the CPUID spoof (SpoofCpuid / SpoofAvx2)
-        if (f == 39) return TRUE;                        // PF_AVX_INSTRUCTIONS_AVAILABLE
-        if (f == 40) return g_spoofAvx2 ? TRUE : FALSE;  // PF_AVX2_INSTRUCTIONS_AVAILABLE
+        if (f == 39) result = TRUE;                        // PF_AVX_INSTRUCTIONS_AVAILABLE
+        else if (f == 40) result = g_spoofAvx2 ? TRUE : FALSE;  // PF_AVX2_INSTRUCTIONS_AVAILABLE
+        else result = g_realIpfp ? g_realIpfp(f) : FALSE;
+    } else {
+        result = g_realIpfp ? g_realIpfp(f) : FALSE;
     }
-    return g_realIpfp ? g_realIpfp(f) : FALSE;
+    if (f == 39 || f == 40) Log("Hook_Ipfp: f=%lu result=%d (spoofMode=%d spoofAvx2=%d)\r\n",
+        static_cast<unsigned long>(f), result, g_spoofMode, g_spoofAvx2);
+    return result;
 }
 static DWORD64 WINAPI Hook_GetEnabledXStateFeatures(void) {
-    return (g_realGexsf ? g_realGexsf() : 0) | 7;        // x87 | SSE | AVX
+    // Set x87 | SSE | AVX | AVX2 | FMA | BMI1 | BMI2 | AVX512F
+    // bit 0=x87, 1=SSE, 2=AVX, 5=AVX2, 6=FMA, 7=BMI1, 8=BMI2, 16=AVX512F
+    return (g_realGexsf ? g_realGexsf() : 0) | 0x12007;   // 0x7 (x87|SSE|AVX) | 0x20 (AVX2) | 0x60 (FMA|BMI1) | 0x100 (BMI2) | 0x10000 (AVX512F)
 }
 
 static void HookImports(HMODULE mod) noexcept {
@@ -5966,12 +5974,17 @@ static void DrainPackedModules() noexcept {
 // kernelbase!IsProcessorFeaturePresent is also reached through GetProcAddress and from DLLs, which the IAT hook misses.
 // The replacement does what the original does (reads KUSER_SHARED_DATA) and reports AVX/AVX2 as present.
 static BOOL WINAPI Hook_IpfpInline(DWORD f) {
+    BOOL result;
     if (g_spoofMode != 0) {
-        if (f == 39) return TRUE;
-        if (f == 40) return g_spoofAvx2 ? TRUE : FALSE;
+        if (f == 39) result = TRUE;
+        else if (f == 40) result = g_spoofAvx2 ? TRUE : FALSE;
+        else result = FALSE;
     }
-    if (f >= 64) return FALSE;
-    return *reinterpret_cast<volatile const BOOLEAN*>(0x7FFE0274ull + f) ? TRUE : FALSE;
+    if (f >= 64) result = FALSE;
+    else result = *reinterpret_cast<volatile const BOOLEAN*>(0x7FFE0274ull + f) ? TRUE : FALSE;
+    if (f == 39 || f == 40) Log("Hook_IpfpInline: f=%lu result=%d (spoofMode=%d spoofAvx2=%d)\r\n",
+        static_cast<unsigned long>(f), result, g_spoofMode, g_spoofAvx2);
+    return result;
 }
 static void InlineHookIpfp() noexcept {
     HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
