@@ -130,7 +130,7 @@ void Log(const char* fmt, ...) noexcept {
 // bypassing the hooked export entirely.
 static uint8_t* g_vpStub = nullptr;          // direct syscall stub: shuffle regs, mov eax,imm, syscall, ret
 typedef LONG (WINAPI* NtPV_t)(HANDLE, PVOID*, PULONG, ULONG, PULONG);
-static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
+static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = nullptr) noexcept {
     // Read the syscall number from the LOADED ntdll.dll (not the on-disk file - File I/O in the
     // target process may fail). The packer detours NtProtectVirtualMemory's export with a
     // detours-style hook (48 FF 25 = jmp [rip+...]). We follow that jump to the trampoline,
@@ -170,6 +170,7 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
         for (int off = 0; off < 32; ++off) {
             if (tramp[off] == 0xB8 && tramp[off + 5] == 0x0F && tramp[off + 6] == 0x05) {
                 syscallNum = *reinterpret_cast<const uint32_t*>(tramp + off + 1);
+                if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(tramp) + off - 3;
                 return true;
             }
         }
@@ -179,6 +180,7 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
     for (int off = 0; off < 16; ++off) {
         if (stubAddr[off] == 0xB8 && stubAddr[off + 5] == 0x0F && stubAddr[off + 6] == 0x05) {
             syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + off + 1);
+            if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(stubAddr) + off - 3;
             return true;
         }
     }
@@ -189,11 +191,31 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum) noexcept {
 static bool BuildVpSyscallStub() noexcept {
     if (g_vpStub) return true;
     uint32_t num = 0;
-    if (!FindNtPVSyscallNumber(num)) { Log("direct syscall: NtProtectVirtualMemory syscall number not found\r\n"); return false; }
-    g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!g_vpStub) return false;
-    auto* s = g_vpStub;
-    // Minimal syscall stub - identical to ntdll's own stub.
+    uint8_t* origStub = nullptr;
+    if (!FindNtPVSyscallNumber(num, &origStub)) { Log("direct syscall: NtProtectVirtualMemory syscall number not found\r\n"); return false; }
+    // Try using the original ntdll stub from the trampoline directly.
+    // This guarantees correct bytecode and bypasses any packer SSDT hook on
+    // our own allocated memory. The trampoline stub is 11 bytes: mov r10,rcx;
+    // mov eax,imm32; syscall; ret.
+    if (origStub) {
+        // Verify the stub looks valid: mov r10,rcx; mov eax,imm32; syscall; ret
+        if (origStub[0] == 0x4C && origStub[1] == 0x8B && origStub[2] == 0xD1 &&
+            origStub[3] == 0xB8 && origStub[8] == 0x0F && origStub[9] == 0x05 && origStub[10] == 0xC3) {
+            g_vpStub = origStub;
+            Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using original trampoline stub at %p)\r\n",
+                static_cast<unsigned long>(num), origStub);
+            return true;
+        }
+        // Also check 45 8A D1 variant
+        if (origStub[0] == 0x45 && origStub[1] == 0x8A && origStub[2] == 0xD1 &&
+            origStub[3] == 0xB8 && origStub[8] == 0x0F && origStub[9] == 0x05 && origStub[10] == 0xC3) {
+            g_vpStub = origStub;
+            Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using original trampoline stub at %p)\r\n",
+                static_cast<unsigned long>(num), origStub);
+            return true;
+        }
+    }
+    // Fallback: build our own minimal syscall stub - identical to ntdll's own stub.
     // The Windows x64 syscall convention uses R10 for arg1 (RCX is clobbered by
     // the syscall return address), but RDX/R8/R9/stack are the SAME as the x64
     // calling convention. So NO register shuffling is needed - only move arg1
@@ -206,26 +228,35 @@ static bool BuildVpSyscallStub() noexcept {
     //
     // CRITICAL: 44 8A D1 has REX.W=0 (32-bit mov r10d, ecx) which zero-extends
     // and truncates the 64-bit process handle. Must use 45 8A D1 (W=1, 64-bit).
+    g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!g_vpStub) return false;
+    auto* s = g_vpStub;
     s[0] = 0x45; s[1] = 0x8A; s[2] = 0xD1;
     s[3] = 0xB8;
     *reinterpret_cast<uint32_t*>(s + 4) = num;
     s[8] = 0x0F; s[9] = 0x05;
     s[10] = 0xC3;
     FlushInstructionCache(GetCurrentProcess(), g_vpStub, 64);
-    Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu)\r\n", static_cast<unsigned long>(num));
+    Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using self-built stub)\r\n", static_cast<unsigned long>(num));
     return true;
 }
 // Direct VirtualProtect replacement - same signature, bypasses packer detours.
 static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
     if (!g_vpStub) { Log("DirectVirtualProtect: stub not built\r\n"); return FALSE; }
-    Log("DirectVirtualProtect: addr=%p size=%zu prot=0x%lX\r\n", lpAddr, dwSize, static_cast<unsigned long>(flNewProtect));
+    HANDLE hProc = GetCurrentProcess();
+    MEMORY_BASIC_INFORMATION mbi{};
+    DWORD vqStatus = VirtualQuery(lpAddr, &mbi, sizeof(mbi));
+    Log("DirectVirtualProtect: addr=%p size=%zu prot=0x%lX hProc=%p stub=%p vqStatus=%lu mbiType=%lu mbiProt=0x%lX\r\n",
+        lpAddr, dwSize, static_cast<unsigned long>(flNewProtect), hProc, g_vpStub,
+        static_cast<unsigned long>(vqStatus), static_cast<unsigned long>(mbi.Type), static_cast<unsigned long>(mbi.Protect));
     PVOID base = lpAddr;
     ULONG len = static_cast<ULONG>(dwSize);
     ULONG newProt = flNewProtect;
     ULONG oldProt = 0;
     auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
-    LONG status = stub(GetCurrentProcess(), &base, &len, newProt, &oldProt);
-    Log("DirectVirtualProtect: syscall status=0x%08lX oldProt=0x%lX\r\n", static_cast<unsigned long>(status), static_cast<unsigned long>(oldProt));
+    LONG status = stub(hProc, &base, &len, newProt, &oldProt);
+    Log("DirectVirtualProtect: syscall status=0x%08lX oldProt=0x%lX base_after=%p len_after=%lu\r\n",
+        static_cast<unsigned long>(status), static_cast<unsigned long>(oldProt), base, len);
     if (status < 0) return FALSE;
     if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
     return TRUE;
