@@ -5975,13 +5975,16 @@ static void DrainPackedModules() noexcept {
 // The replacement does what the original does (reads KUSER_SHARED_DATA) and reports AVX/AVX2 as present.
 static BOOL WINAPI Hook_IpfpInline(DWORD f) {
     BOOL result;
-    if (g_spoofMode != 0) {
+    if (g_spoofMode != 0 && (f == 39 || f == 40)) {
         if (f == 39) result = TRUE;
-        else if (f == 40) result = g_spoofAvx2 ? TRUE : FALSE;
-        else result = FALSE;
+        else result = g_spoofAvx2 ? TRUE : FALSE;
     }
-    if (f >= 64) result = FALSE;
-    else result = *reinterpret_cast<volatile const BOOLEAN*>(0x7FFE0274ull + f) ? TRUE : FALSE;
+    else if (f >= 64) {
+        result = FALSE;
+    }
+    else {
+        result = *reinterpret_cast<volatile const BOOLEAN*>(0x7FFE0274ull + f) ? TRUE : FALSE;
+    }
     if (f == 39 || f == 40) Log("Hook_IpfpInline: f=%lu result=%d (spoofMode=%d spoofAvx2=%d)\r\n",
         static_cast<unsigned long>(f), result, g_spoofMode, g_spoofAvx2);
     return result;
