@@ -187,11 +187,31 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = 
         return false;
     }
     Log("FindNtPV: export NOT detoured, scanning directly\r\n");
-    // Not detoured: read the stub directly (mov eax, imm32; syscall)
-    for (int off = 0; off < 16; ++off) {
+    // Dump first 32 bytes of the export stub
+    Log("FindNtPV: export stub first 32 bytes: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+        stubAddr[0], stubAddr[1], stubAddr[2], stubAddr[3], stubAddr[4], stubAddr[5], stubAddr[6], stubAddr[7],
+        stubAddr[8], stubAddr[9], stubAddr[10], stubAddr[11], stubAddr[12], stubAddr[13], stubAddr[14], stubAddr[15]);
+    Log("FindNtPV: export stub bytes 16-31: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+        stubAddr[16], stubAddr[17], stubAddr[18], stubAddr[19], stubAddr[20], stubAddr[21], stubAddr[22], stubAddr[23],
+        stubAddr[24], stubAddr[25], stubAddr[26], stubAddr[27], stubAddr[28], stubAddr[29], stubAddr[30], stubAddr[31]);
+    // Check if it's already a full ntdll-style stub: mov r10,rcx; mov eax,imm32; syscall; ret
+    // Two common encodings: 4C 8B D1 (REX.B=1) or 45 8A D1 (REX.W=1, REX.R=1)
+    if ((stubAddr[0] == 0x4C && stubAddr[1] == 0x8B && stubAddr[2] == 0xD1) ||
+        (stubAddr[0] == 0x45 && stubAddr[1] == 0x8A && stubAddr[2] == 0xD1)) {
+        if (stubAddr[3] == 0xB8 && stubAddr[8] == 0x0F && stubAddr[9] == 0x05 && stubAddr[10] == 0xC3) {
+            syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + 4);
+            if (stubAddrOut) *stubAddrOut = stubAddr;
+            Log("FindNtPV: full stub detected at export, num=%lu, using directly\r\n", static_cast<unsigned long>(syscallNum));
+            return true;
+        }
+    }
+    // Broader scan: look for B8<imm32>0F05 pattern in first 64 bytes
+    for (int off = 0; off < 59; ++off) {
         if (stubAddr[off] == 0xB8 && stubAddr[off + 5] == 0x0F && stubAddr[off + 6] == 0x05) {
             syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + off + 1);
             if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(stubAddr) + off - 3;
+            Log("FindNtPV: found pattern at stub+%d, num=%lu, stubAddrOut=%p\r\n",
+                off, static_cast<unsigned long>(syscallNum), stubAddrOut ? *stubAddrOut : nullptr);
             return true;
         }
     }
@@ -257,7 +277,6 @@ static bool BuildVpSyscallStub() noexcept {
 }
 // Direct VirtualProtect replacement - same signature, bypasses packer detours.
 static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
-    if (!g_vpStub) { Log("DirectVirtualProtect: stub not built\r\n"); return FALSE; }
     HANDLE hProc = GetCurrentProcess();
     MEMORY_BASIC_INFORMATION mbi{};
     DWORD vqStatus = VirtualQuery(lpAddr, &mbi, sizeof(mbi));
@@ -268,6 +287,28 @@ static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtec
     ULONG len = static_cast<ULONG>(dwSize);
     ULONG newProt = flNewProtect;
     ULONG oldProt = 0;
+
+    // First try: call NtProtectVirtualMemory via GetProcAddress.
+    // FindNtPV logs confirmed the export is NOT detoured, so this should
+    // work directly. The GetProcAddress call itself is not hooked by the
+    // packer, so we get the real ntdll function.
+    static auto fnNtPV = reinterpret_cast<NtPV_t>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtProtectVirtualMemory"));
+    if (fnNtPV) {
+        Log("DirectVirtualProtect: trying via GetProcAddress export at %p\r\n", (void*)fnNtPV);
+        LONG status = fnNtPV(hProc, &base, &len, newProt, &oldProt);
+        Log("DirectVirtualProtect: export-call status=0x%08lX oldProt=0x%lX base_after=%p len_after=%lu\r\n",
+            static_cast<unsigned long>(status), static_cast<unsigned long>(oldProt), base, len);
+        if (status >= 0) {
+            if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
+            return TRUE;
+        }
+        Log("DirectVirtualProtect: export call failed, trying syscall stub\r\n");
+    } else {
+        Log("DirectVirtualProtect: GetProcAddress failed for NtProtectVirtualMemory\r\n");
+    }
+
+    // Fallback: use our syscall stub
+    if (!g_vpStub) { Log("DirectVirtualProtect: stub not built\r\n"); return FALSE; }
     auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
     LONG status = stub(hProc, &base, &len, newProt, &oldProt);
     Log("DirectVirtualProtect: syscall status=0x%08lX oldProt=0x%lX base_after=%p len_after=%lu\r\n",
