@@ -5656,13 +5656,19 @@ static uint8_t* g_ipfpAddr = nullptr;
 static uint8_t g_ipfpOrig[12]{};
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static IPFP_t g_realIpfp = nullptr;
+static volatile LONG g_ipfpAvxCalls = 0;   // count of AVX (39) calls
+static volatile LONG g_ipfpAvx2Calls = 0;  // count of AVX2 (40) calls
+static volatile LONG g_gexsfCalls = 0;     // count of GetEnabledXStateFeatures calls
 static GEXSF_t g_realGexsf = nullptr;
 static BOOL WINAPI Hook_IsProcessorFeaturePresent(DWORD f) {
+    if (f == 39) InterlockedIncrement(&g_ipfpAvxCalls);
+    if (f == 40) InterlockedIncrement(&g_ipfpAvx2Calls);
     if (g_spoofMode != 0 && f == 39) return TRUE;                  // PF_AVX_INSTRUCTIONS_AVAILABLE
     if (g_spoofMode != 0 && f == 40) return g_spoofAvx2 ? TRUE : FALSE;  // PF_AVX2_INSTRUCTIONS_AVAILABLE
     return g_realIpfp ? g_realIpfp(f) : FALSE;
 }
 static DWORD64 WINAPI Hook_GetEnabledXStateFeatures(void) {
+    InterlockedIncrement(&g_gexsfCalls);
     // XState bitmask: 0x7 (x87|SSE|AVX) | 0x20 (AVX2) | 0x40 (FMA) | 0x80 (BMI1) | 0x100 (BMI2)
     // 0x1E7 = x87|SSE|AVX|AVX2|FMA|BMI1|BMI2
     return (g_realGexsf ? g_realGexsf() : 0) | 0x1E7;
@@ -5966,6 +5972,8 @@ static void DrainPackedModules() noexcept {
 // kernelbase!IsProcessorFeaturePresent is also reached through GetProcAddress and from DLLs, which the IAT hook misses.
 // The replacement does what the original does (reads KUSER_SHARED_DATA) and reports AVX/AVX2 as present.
 static BOOL WINAPI Hook_IpfpInline(DWORD f) {
+    if (f == 39) InterlockedIncrement(&g_ipfpAvxCalls);
+    if (f == 40) InterlockedIncrement(&g_ipfpAvx2Calls);
     if (g_spoofMode != 0 && f == 39) return TRUE;
     if (g_spoofMode != 0 && f == 40) return g_spoofAvx2 ? TRUE : FALSE;
     if (f >= 64) return FALSE;
@@ -6629,6 +6637,8 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     }
 	rcjit::g_prevUef = SetUnhandledExceptionFilter(rcjit::CrashFilter);   // the game may replace it with its own filter
     rcjit::g_initialized = true;
+    rcjit::Log("hook counters: ipfpAvx=%ld ipfpAvx2=%ld gexsf=%ld\r\n",
+        rcjit::g_ipfpAvxCalls, rcjit::g_ipfpAvx2Calls, rcjit::g_gexsfCalls);
     rcjit::SetStatus(ERROR_SUCCESS, "RuntimeCompatJIT initialized; lazy AVX/AVX2/FMA/F16C/BMI translation enabled");
     ReleaseSRWLockExclusive(&rcjit::g_lock);
     InterlockedExchange(&rcjit::g_stopWorker, 0);
