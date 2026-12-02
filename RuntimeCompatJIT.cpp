@@ -134,6 +134,10 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = 
     // Read the syscall number from the LOADED ntdll.dll (not the on-disk file - File I/O in the
     // target process may fail). The packer detours NtProtectVirtualMemory's export with a
     // detours-style hook (48 FF 25 = jmp [rip+...]). We follow that jump to the trampoline,
+    // where the original stub bytes (mov r10,rcx; mov eax,imm32; syscall; ret) are preserved.
+    // Read the syscall number from the LOADED ntdll.dll (not the on-disk file - File I/O in the
+    // target process may fail). The packer detours NtProtectVirtualMemory's export with a
+    // detours-style hook (48 FF 25 = jmp [rip+...]). We follow that jump to the trampoline,
     // where the original stub bytes (mov eax, imm32; syscall) are preserved, and extract the
     // syscall number from there.
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -160,22 +164,29 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = 
     }
     if (!exportRva) return false;
     auto* stubAddr = base + exportRva;
+    Log("FindNtPV: export RVA=0x%X stubAddr=%p first3=%02X %02X %02X\r\n",
+        exportRva, stubAddr, stubAddr[0], stubAddr[1], stubAddr[2]);
     // Check if the stub is detoured: first bytes 48 FF 25 = jmp [rip+disp32]
     if (stubAddr[0] == 0x48 && stubAddr[1] == 0xFF && stubAddr[2] == 0x25) {
         int32_t disp = *reinterpret_cast<const int32_t*>(stubAddr + 3);
         auto* indirectAddr = stubAddr + 7 + disp;
         uint64_t trampAddr = *reinterpret_cast<const uint64_t*>(indirectAddr);
         auto* tramp = reinterpret_cast<const uint8_t*>(trampAddr);
+        Log("FindNtPV: trampoline at %p, first 16 bytes: %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+            trampAddr, tramp[0], tramp[1], tramp[2], tramp[3], tramp[4], tramp[5], tramp[6], tramp[7]);
         // Trampoline contains original stub bytes: mov r10,rcx; mov eax,imm32; syscall; ret
         for (int off = 0; off < 32; ++off) {
             if (tramp[off] == 0xB8 && tramp[off + 5] == 0x0F && tramp[off + 6] == 0x05) {
                 syscallNum = *reinterpret_cast<const uint32_t*>(tramp + off + 1);
                 if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(tramp) + off - 3;
+                Log("FindNtPV: found pattern at tramp+%d, num=%lu, stubAddrOut=%p\r\n",
+                    off, static_cast<unsigned long>(syscallNum), stubAddrOut ? *stubAddrOut : nullptr);
                 return true;
             }
         }
         return false;
     }
+    Log("FindNtPV: export NOT detoured, scanning directly\r\n");
     // Not detoured: read the stub directly (mov eax, imm32; syscall)
     for (int off = 0; off < 16; ++off) {
         if (stubAddr[off] == 0xB8 && stubAddr[off + 5] == 0x0F && stubAddr[off + 6] == 0x05) {
@@ -186,6 +197,7 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = 
     }
     // Fallback: hardcoded syscall number for NtProtectVirtualMemory on x64 Windows 10/11
     syscallNum = 0x75;   // 117 - stable across Windows 10 1809+ and Windows 11
+    Log("FindNtPV: FALLBACK used, num=%lu (trampoline scan failed)\r\n", static_cast<unsigned long>(syscallNum));
     return true;
 }
 static bool BuildVpSyscallStub() noexcept {
@@ -198,22 +210,21 @@ static bool BuildVpSyscallStub() noexcept {
     // our own allocated memory. The trampoline stub is 11 bytes: mov r10,rcx;
     // mov eax,imm32; syscall; ret.
     if (origStub) {
-        // Verify the stub looks valid: mov r10,rcx; mov eax,imm32; syscall; ret
-        if (origStub[0] == 0x4C && origStub[1] == 0x8B && origStub[2] == 0xD1 &&
-            origStub[3] == 0xB8 && origStub[8] == 0x0F && origStub[9] == 0x05 && origStub[10] == 0xC3) {
+        // Use the original ntdll stub from the trampoline directly.
+        // FindNtPVSyscallNumber already verified the B8<imm32>0F05 pattern exists,
+        // and stubAddrOut points to 3 bytes before it (the mov r10,rcx prefix).
+        // Don't require exact byte matching - the mov r10,rcx encoding can vary.
+        // Just verify the syscall+ret tail is present.
+        if (origStub[8] == 0x0F && origStub[9] == 0x05 && origStub[10] == 0xC3) {
             g_vpStub = origStub;
-            Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using original trampoline stub at %p)\r\n",
-                static_cast<unsigned long>(num), origStub);
+            Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using original trampoline stub at %p, bytes: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X)\r\n",
+                static_cast<unsigned long>(num), origStub,
+                origStub[0], origStub[1], origStub[2], origStub[3], origStub[4],
+                origStub[5], origStub[6], origStub[7], origStub[8], origStub[9], origStub[10]);
             return true;
         }
-        // Also check 45 8A D1 variant
-        if (origStub[0] == 0x45 && origStub[1] == 0x8A && origStub[2] == 0xD1 &&
-            origStub[3] == 0xB8 && origStub[8] == 0x0F && origStub[9] == 0x05 && origStub[10] == 0xC3) {
-            g_vpStub = origStub;
-            Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using original trampoline stub at %p)\r\n",
-                static_cast<unsigned long>(num), origStub);
-            return true;
-        }
+        Log("direct syscall: original stub found at %p but tail bytes invalid (%02X %02X %02X), falling back to self-built\r\n",
+            origStub, origStub[8], origStub[9], origStub[10]);
     }
     // Fallback: build our own minimal syscall stub - identical to ntdll's own stub.
     // The Windows x64 syscall convention uses R10 for arg1 (RCX is clobbered by
@@ -228,8 +239,12 @@ static bool BuildVpSyscallStub() noexcept {
     //
     // CRITICAL: 44 8A D1 has REX.W=0 (32-bit mov r10d, ecx) which zero-extends
     // and truncates the 64-bit process handle. Must use 45 8A D1 (W=1, 64-bit).
+    // NOTE: VirtualAlloc may be hooked by the packer and return its own region
+    // (observed: stub at 0x180000, same as packer trampoline region). The packer
+    // can then modify our stub bytes. Prefer the original ntdll trampoline stub.
     g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (!g_vpStub) return false;
+    Log("direct syscall: VirtualAlloc returned %p for self-built stub\r\n", g_vpStub);
     auto* s = g_vpStub;
     s[0] = 0x45; s[1] = 0x8A; s[2] = 0xD1;
     s[3] = 0xB8;
