@@ -193,29 +193,24 @@ static bool BuildVpSyscallStub() noexcept {
     g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (!g_vpStub) return false;
     auto* s = g_vpStub;
-    // Syscall-convention stub for NtProtectVirtualMemory.
-    // Syscall convention: R10=arg1, RCX=arg2, RDX=arg3, R8=arg4, R9=arg5
-    // Calling convention: RCX=arg1, RDX=arg2, R8=arg3, R9=arg4, stack=arg5
-    // We need to shuffle registers so the stub's args match the syscall convention.
-    // CRITICAL: use opcode 8A (MOV r, r/m: reg=dest, r/m=src), NOT 8B (MOV r/m, r: reg=src, r/m=dest)!
-    // With 8B all the moves were reversed, scrambling every argument → 0xC0000005.
-    //   mov r10, rcx     ; 45 8A D1   (REX.W=1, REX.R=1: reg=r10, r/m=rcx)
-    //   mov rcx, rdx     ; 41 8A CA   (REX.W=1: reg=rcx, r/m=rdx)
-    //   mov rdx, r8      ; 49 8A D0   (REX.W=1, REX.B=1: reg=rdx, r/m=r8)
-    //   mov r8, r9       ; 4F 8A C1   (REX.W=1, REX.R=1, REX.B=1: reg=r8, r/m=r9)
-    //   mov r9, [rsp+8]  ; 45 8A 4C 24 08 (REX.W=1, REX.R=1: reg=r9, r/m=SIB[rsp+8])
+    // Minimal syscall stub - identical to ntdll's own stub.
+    // The Windows x64 syscall convention uses R10 for arg1 (RCX is clobbered by
+    // the syscall return address), but RDX/R8/R9/stack are the SAME as the x64
+    // calling convention. So NO register shuffling is needed - only move arg1
+    // from RCX to R10. Extra shuffle moves corrupt args 2-5 → access violation.
+    //
+    //   mov r10, rcx     ; 45 8A D1  (REX.W=1, REX.R=1: 64-bit, reg=r10, r/m=rcx)
     //   mov eax, imm32   ; B8 <num>
     //   syscall          ; 0F 05
     //   ret              ; C3
-    s[0]  = 0x45; s[1]  = 0x8A; s[2]  = 0xD1;
-    s[3]  = 0x41; s[4]  = 0x8A; s[5]  = 0xCA;
-    s[6]  = 0x49; s[7]  = 0x8A; s[8]  = 0xD0;
-    s[9]  = 0x4F; s[10] = 0x8A; s[11] = 0xC1;
-    s[12] = 0x45; s[13] = 0x8A; s[14] = 0x4C; s[15] = 0x24; s[16] = 0x08;
-    s[17] = 0xB8;
-    *reinterpret_cast<uint32_t*>(s + 18) = num;
-    s[22] = 0x0F; s[23] = 0x05;
-    s[24] = 0xC3;
+    //
+    // CRITICAL: 44 8A D1 has REX.W=0 (32-bit mov r10d, ecx) which zero-extends
+    // and truncates the 64-bit process handle. Must use 45 8A D1 (W=1, 64-bit).
+    s[0] = 0x45; s[1] = 0x8A; s[2] = 0xD1;
+    s[3] = 0xB8;
+    *reinterpret_cast<uint32_t*>(s + 4) = num;
+    s[8] = 0x0F; s[9] = 0x05;
+    s[10] = 0xC3;
     FlushInstructionCache(GetCurrentProcess(), g_vpStub, 64);
     Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu)\r\n", static_cast<unsigned long>(num));
     return true;
