@@ -176,12 +176,16 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = 
             trampAddr, tramp[0], tramp[1], tramp[2], tramp[3], tramp[4], tramp[5], tramp[6], tramp[7]);
         // Trampoline contains original stub bytes: mov r10,rcx; mov eax,imm32; syscall; ret
         for (int off = 0; off < 32; ++off) {
-            if (tramp[off] == 0xB8 && tramp[off + 5] == 0x0F && tramp[off + 6] == 0x05) {
+            if (tramp[off] == 0xB8) {
                 syscallNum = *reinterpret_cast<const uint32_t*>(tramp + off + 1);
-                if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(tramp) + off - 3;
-                Log("FindNtPV: found pattern at tramp+%d, num=%lu, stubAddrOut=%p\r\n",
-                    off, static_cast<unsigned long>(syscallNum), stubAddrOut ? *stubAddrOut : nullptr);
-                return true;
+                for (int j = off + 5; j < off + 18 && j < 32; ++j) {
+                    if (tramp[j] == 0x0F && tramp[j + 1] == 0x05) {
+                        if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(tramp) + off - 3;
+                        Log("FindNtPV: found pattern at tramp+%d, num=%lu, syscall at +%d, stubAddrOut=%p\r\n",
+                            off, static_cast<unsigned long>(syscallNum), j - off, stubAddrOut ? *stubAddrOut : nullptr);
+                        return true;
+                    }
+                }
             }
         }
         return false;
@@ -194,25 +198,39 @@ static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = 
     Log("FindNtPV: export stub bytes 16-31: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
         stubAddr[16], stubAddr[17], stubAddr[18], stubAddr[19], stubAddr[20], stubAddr[21], stubAddr[22], stubAddr[23],
         stubAddr[24], stubAddr[25], stubAddr[26], stubAddr[27], stubAddr[28], stubAddr[29], stubAddr[30], stubAddr[31]);
-    // Check if it's already a full ntdll-style stub: mov r10,rcx; mov eax,imm32; syscall; ret
-    // Two common encodings: 4C 8B D1 (REX.B=1) or 45 8A D1 (REX.W=1, REX.R=1)
+    // Check if it's already a full ntdll-style stub: mov r10,rcx; mov eax,imm32; ...
+    // The standard ntdll stub format is:
+    //   mov r10, rcx     ; 4C 8B D1 (or 45 8A D1)
+    //   mov eax, imm32   ; B8 <num>
+    //   test byte [...]  ; F6 04 25 ... (kiSystemService check, may be absent)
+    //   jne +offset     ; 75 <off> (may be absent)
+    //   syscall         ; 0F 05
+    //   ret              ; C3
+    // The syscall number is ALWAYS at offset 4 (after B8 imm32).
+    // The B8<imm32> may not be immediately followed by 0F 05 due to the test/jne.
     if ((stubAddr[0] == 0x4C && stubAddr[1] == 0x8B && stubAddr[2] == 0xD1) ||
         (stubAddr[0] == 0x45 && stubAddr[1] == 0x8A && stubAddr[2] == 0xD1)) {
-        if (stubAddr[3] == 0xB8 && stubAddr[8] == 0x0F && stubAddr[9] == 0x05 && stubAddr[10] == 0xC3) {
+        if (stubAddr[3] == 0xB8) {
             syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + 4);
             if (stubAddrOut) *stubAddrOut = stubAddr;
-            Log("FindNtPV: full stub detected at export, num=%lu, using directly\r\n", static_cast<unsigned long>(syscallNum));
+            Log("FindNtPV: mov r10,rcx + B8 detected, num=%lu, using original stub directly\r\n",
+                static_cast<unsigned long>(syscallNum));
             return true;
         }
     }
-    // Broader scan: look for B8<imm32>0F05 pattern in first 64 bytes
+    // Broader scan: look for B8<imm32> in first 64 bytes, followed by (optional test/jne) 0F 05
     for (int off = 0; off < 59; ++off) {
-        if (stubAddr[off] == 0xB8 && stubAddr[off + 5] == 0x0F && stubAddr[off + 6] == 0x05) {
+        if (stubAddr[off] == 0xB8) {
             syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + off + 1);
-            if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(stubAddr) + off - 3;
-            Log("FindNtPV: found pattern at stub+%d, num=%lu, stubAddrOut=%p\r\n",
-                off, static_cast<unsigned long>(syscallNum), stubAddrOut ? *stubAddrOut : nullptr);
-            return true;
+            // Verify there's a syscall somewhere within the next 12 bytes
+            for (int j = off + 5; j < off + 18 && j < 64; ++j) {
+                if (stubAddr[j] == 0x0F && stubAddr[j + 1] == 0x05) {
+                    if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(stubAddr) + off - 3;
+                    Log("FindNtPV: found B8 at stub+%d, num=%lu, syscall at +%d, stubAddrOut=%p\r\n",
+                        off, static_cast<unsigned long>(syscallNum), j - off, stubAddrOut ? *stubAddrOut : nullptr);
+                    return true;
+                }
+            }
         }
     }
     // Fallback: hardcoded syscall number for NtProtectVirtualMemory on x64 Windows 10/11
