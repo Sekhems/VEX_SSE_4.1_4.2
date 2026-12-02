@@ -1,0 +1,108 @@
+[16:24:43.234] === RCJITInject start ===
+[16:24:43.234] Loading config: rcjit_inject.ini
+[16:24:43.234] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[16:24:43.234] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[16:24:43.234] Local export check (PE parse, no DllMain)...
+[16:24:43.234] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[16:24:43.234] Started PID 5460 suspended
+[16:24:43.297] LoadLibraryW OK, remote HMODULE=0x0000000048A30000
+[16:24:43.297] Remote init at 00007FF948A4D360 (base=00007FF948A30000 + rva=0x1D360)
+[16:24:43.297] Remote RuntimeCompatJIT_Initialize returned 1
+[16:24:43.297] RuntimeCompatJIT_Initialize OK.
+[16:24:43.297] Resumed. JIT should be active.
+[16:32:33.213] === RCJITInject start ===
+[16:32:33.213] Loading config: rcjit_inject.ini
+[16:32:33.213] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[16:32:33.213] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[16:32:33.213] Local export check (PE parse, no DllMain)...
+[16:32:33.213] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[16:32:33.213] Started PID 4076 suspended
+[16:32:33.260] LoadLibraryW OK, remote HMODULE=0x0000000048A30000
+[16:32:33.276] Remote init at 00007FF948A4D360 (base=00007FF948A30000 + rva=0x1D360)
+[16:32:33.276] Remote RuntimeCompatJIT_Initialize returned 1
+[16:32:33.276] RuntimeCompatJIT_Initialize OK.
+[16:32:33.276] Resumed. JIT should be active.
+[16:37:43.311] === RCJITInject start ===
+[16:37:43.311] Loading config: rcjit_inject.ini
+[16:37:43.311] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[16:37:43.311] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[16:37:43.311] Local export check (PE parse, no DllMain)...
+[16:37:43.311] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[16:37:43.311] Started PID 6780 suspended
+[16:37:43.374] LoadLibraryW OK, remote HMODULE=0x0000000048A80000
+[16:37:43.374] Remote init at 00007FF948A9D360 (base=00007FF948A80000 + rva=0x1D360)
+[16:37:43.374] Remote RuntimeCompatJIT_Initialize returned 1
+[16:37:43.374] RuntimeCompatJIT_Initialize OK.
+[16:37:43.374] Resumed. JIT should be active.
+[16:42:38.719] === RCJITInject start ===
+[16:42:38.719] Loading config: rcjit_inject.ini
+[16:42:38.719] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[16:42:38.719] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[16:42:38.719] Local export check (PE parse, no DllMain)...
+[16:42:38.719] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[16:42:38.719] Started PID 1300 suspended
+[16:42:38.783] LoadLibraryW OK, remote HMODULE=0x0000000049040000
+[16:42:38.783] Remote init at 00007FF94905D360 (base=00007FF949040000 + rva=0x1D360)
+[16:42:38.783] Remote RuntimeCompatJIT_Initialize returned 1
+[16:42:38.783] RuntimeCompatJIT_Initialize OK.
+[16:42:38.783] Resumed. JIT should be active.
+[16:46:59.500] === RCJITInject start ===
+[16:46:59.500] Loading config: rcjit_inject.ini
+[16:46:59.500] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[16:46:59.500] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[16:46:59.500] Local export check (PE parse, no DllMain)...
+[16:46:59.500] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[16:46:59.500] Started PID 3920 suspended
+[16:46:59.547] LoadLibraryW OK, remote HMODULE=0x0000000049040000
+[16:46:59.563] Remote init at 00007FF94905D360 (base=00007FF949040000 + rva=0x1D360)
+[16:46:59.563] Remote RuntimeCompatJIT_Initialize returned 1
+[16:46:59.563] RuntimeCompatJIT_Initialize OK.
+[16:46:59.563] Resumed. JIT should be active.
+[16:50:40.404] === RCJITInject start ===
+[16:50:40.404] Loading config: rcjit_inject.ini
+[16:50:40.404] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[16:50:40.404] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[16:50:40.404] Local export check (PE parse, no DllMain)...
+[16:50:40.404] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[16:50:40.404] Started PID 7060 suspended
+[16:50:40.452] LoadLibraryW OK, remote HMODULE=0x0000000049040000
+[16:50:40.452] Remote init at 00007FF94905D360 (base=00007FF949040000 + rva=0x1D360)
+[16:50:40.468] Remote RuntimeCompatJIT_Initialize returned 1
+[16:50:40.468] RuntimeCompatJIT_Initialize OK.
+[16:50:40.468] Resumed. JIT should be active.
+[17:15:47.368] === RCJITInject start ===
+[17:15:47.368] Loading config: rcjit_inject.ini
+[17:15:47.383] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[17:15:47.383] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[17:15:47.383] Local export check (PE parse, no DllMain)...
+[17:15:47.383] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[17:15:47.383] Started PID 6436 suspended
+[17:15:47.437] LoadLibraryW OK, remote HMODULE=0x00000000499D0000
+[17:15:47.441] Remote init at 00007FF9499ED360 (base=00007FF9499D0000 + rva=0x1D360)
+[17:15:47.441] Remote RuntimeCompatJIT_Initialize returned 1
+[17:15:47.441] RuntimeCompatJIT_Initialize OK.
+[17:15:47.441] Resumed. JIT should be active.
+[17:20:55.788] === RCJITInject start ===
+[17:20:55.788] Loading config: rcjit_inject.ini
+[17:20:55.788] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[17:20:55.788] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[17:20:55.788] Local export check (PE parse, no DllMain)...
+[17:20:55.788] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[17:20:55.804] Started PID 4616 suspended
+[17:20:55.852] LoadLibraryW OK, remote HMODULE=0x00000000489C0000
+[17:20:55.852] Remote init at 00007FF9489DD360 (base=00007FF9489C0000 + rva=0x1D360)
+[17:20:55.852] Remote RuntimeCompatJIT_Initialize returned 1
+[17:20:55.852] RuntimeCompatJIT_Initialize OK.
+[17:20:55.852] Resumed. JIT should be active.
+[17:28:42.953] === RCJITInject start ===
+[17:28:42.953] Loading config: rcjit_inject.ini
+[17:28:42.953] DLL: F:\DOOM.The.Dark.Ages.Premium.Edition-InsaneRamZes\RuCoJIT.dll
+[17:28:42.953] WARNING: SeDebugPrivilege not enabled. Run as Administrator!
+[17:28:42.953] Local export check (PE parse, no DllMain)...
+[17:28:42.953] Export RuntimeCompatJIT_Initialize found at RVA 0x1D360.
+[17:28:42.968] Started PID 5900 suspended
+[17:28:43.020] LoadLibraryW OK, remote HMODULE=0x00000000489C0000
+[17:28:43.023] Remote init at 00007FF9489DD360 (base=00007FF9489C0000 + rva=0x1D360)
+[17:28:43.027] Remote RuntimeCompatJIT_Initialize returned 1
+[17:28:43.027] RuntimeCompatJIT_Initialize OK.
+[17:28:43.027] Resumed. JIT should be active.
