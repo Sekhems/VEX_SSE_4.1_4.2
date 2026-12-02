@@ -1,0 +1,108 @@
+RuntimeCompatJIT init: host SSE4.2=1
+FindNtPV: export RVA=0x160050 stubAddr=00007FF969600050 first3=4C 8B D1
+FindNtPV: export NOT detoured, scanning directly
+FindNtPV: export stub first 32 bytes: 4C 8B D1 B8 50 00 00 00 F6 04 25 08 03 FE 7F 01
+FindNtPV: export stub bytes 16-31: 75 03 0F 05 C3 CD 2E C3 0F 1F 84 00 00 00 00 00
+FindNtPV: FALLBACK used, num=117 (trampoline scan failed)
+direct syscall: VirtualAlloc returned 0000000000180000 for self-built stub
+direct syscall: NtProtectVirtualMemory syscall stub built (num=117, using self-built stub)
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+[err 126] could not install software FMA helper in runtime memory
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+RuntimeCompatJIT init: host SSE4.2=1
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=00000000053A1000 size=4096 prot=0x20 hProc=FFFFFFFFFFFFFFFF stub=0000000000180000 vqStatus=48 mbiType=131072 mbiProt=0x4
+DirectVirtualProtect: trying via GetProcAddress export at 00007FF969600050
+DirectVirtualProtect: export-call status=0xC0000018 oldProt=0x1 base_after=00000000053A1000 len_after=4096
+DirectVirtualProtect: export call failed, trying syscall stub
+DirectVirtualProtect: syscall status=0xC0000005 oldProt=0x1 base_after=00000000053A1000 len_after=4096
