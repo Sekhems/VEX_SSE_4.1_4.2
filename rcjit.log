@@ -1,0 +1,7 @@
+RuntimeCompatJIT init: host SSE4.2=1
+direct syscall: NtProtectVirtualMemory syscall stub built (num=117)
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+DirectVirtualProtect: addr=0000000005431000 size=4096 prot=0x20
