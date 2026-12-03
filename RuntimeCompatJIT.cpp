@@ -4993,9 +4993,9 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
     for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
-            // Jump 256 MiB through unmapped space - VirtualQuery per 1 MiB is too slow
-            // for 128 TB of address space (128M calls). 256 MiB jumps reduce to ~500K.
-            cursor += 0x10000000;
+            // Jump 4 GiB through unmapped space - VirtualQuery per 256 MiB still means
+            // ~500K calls for 128 TB = ~15s. 4 GiB jumps reduce to ~32K calls = ~1s.
+            cursor += 0x100000000ull;
             continue;
         }
         if (mbi.State != MEM_COMMIT) {
@@ -5095,7 +5095,7 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
         cursor = regionEnd;
         if (cursor > 0x7FFFFFFFFFF0000ull) break;
         ++regionsChecked;
-        if (regionsChecked % 100 == 0)
+        if (regionsChecked % 10 == 0)
             Log("ALL private scan: %zu region(s), %zu page(s) scanned, cpuid=%zu xgetbv=%zu\r\n",
                 regionsChecked, scanned, nCpuid, nXgetbv);
     }
