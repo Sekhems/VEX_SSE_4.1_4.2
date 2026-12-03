@@ -4986,11 +4986,16 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
     nCpuid = nXgetbv = nTz = nLz = 0;
     size_t scanned = 0;
     size_t regionsChecked = 0;
+    // Hard limit: scan at most 8192 pages (32 MiB of actual code) across all regions.
+    // This caps total scan time to a few seconds even on large address spaces.
+    const size_t maxTotalPages = 8192;
     // Enumerate from low memory to high
     for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
-            cursor += 0x100000;
+            // Jump 256 MiB through unmapped space - VirtualQuery per 1 MiB is too slow
+            // for 128 TB of address space (128M calls). 256 MiB jumps reduce to ~500K.
+            cursor += 0x10000000;
             continue;
         }
         if (mbi.State != MEM_COMMIT) {
@@ -5011,9 +5016,11 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
         }
         const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
         const uintptr_t regionEnd = regionStart + mbi.RegionSize;
-        // Cap each region to 512 pages (2 MiB) to avoid huge allocations
+        // Cap each region and check global page limit
         const size_t totalPages = (regionEnd - regionStart) / 0x1000;
-        const size_t pagesToScan = std::min<size_t>(totalPages, 512);
+        const size_t remaining = maxTotalPages - scanned;
+        if (remaining == 0) break;
+        const size_t pagesToScan = std::min<size_t>(totalPages, std::min<size_t>(512, remaining));
 
         for (size_t pg = 0; pg < pagesToScan; ++pg) {
             const uintptr_t pageAddr = regionStart + pg * 0x1000;
@@ -5087,6 +5094,10 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
         }
         cursor = regionEnd;
         if (cursor > 0x7FFFFFFFFFF0000ull) break;
+        ++regionsChecked;
+        if (regionsChecked % 100 == 0)
+            Log("ALL private scan: %zu region(s), %zu page(s) scanned, cpuid=%zu xgetbv=%zu\r\n",
+                regionsChecked, scanned, nCpuid, nXgetbv);
     }
     return scanned;
 }
