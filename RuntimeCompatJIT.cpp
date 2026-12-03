@@ -5102,6 +5102,128 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
     return scanned;
 }
 
+// Scan executable memory for VMProtect's CPUID vendor strings ("GenuineIntel"/"AuthenticAMD").
+// VMProtect fakes CPUID results with hardcoded constants. The vendor string appears in
+// the CPUID handler for leaf 0 (EDX). The leaf 7 (AVX2) handler has the EBX feature
+// constant nearby. Patch the AVX2 bit (bit 5 = 0x20) into the leaf 7 EBX constant.
+static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
+    nPatched = 0;
+    size_t regionsScanned = 0;
+    const uint8_t vendorIntel[12] = { 'G','e','n','u','i','n','e','I','n','t','e','l' };
+    const uint8_t vendorAmd[12]   = { 'A','u','t','h','e','n','t','i','c','A','M','D' };
+
+    for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
+            cursor += 0x100000000ull;
+            continue;
+        }
+        if (mbi.State != MEM_COMMIT) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (cursor < 0x10000) break;
+            continue;
+        }
+        // Scan executable regions of any type
+        const bool executable = (mbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE));
+        if (!executable) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+        const size_t totalPages = (regionEnd - regionStart) / 0x1000;
+        const size_t pagesToScan = std::min<size_t>(totalPages, 512);
+
+        for (size_t pg = 0; pg < pagesToScan; ++pg) {
+            const uintptr_t pageAddr = regionStart + pg * 0x1000;
+            MEMORY_BASIC_INFORMATION mbi2{};
+            if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi2, sizeof(mbi2))) continue;
+            if (mbi2.State != MEM_COMMIT) continue;
+            if ((mbi2.Protect & PAGE_GUARD)) continue;
+            if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
+
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            __try {
+                // Search for vendor strings in this page
+                for (size_t k = 0; k + 12 <= 0x1000; ++k) {
+                    bool isVendor = false;
+                    bool isIntel = false;
+                    if (memcmp(page + k, vendorIntel, 12) == 0) { isVendor = true; isIntel = true; }
+                    else if (memcmp(page + k, vendorAmd, 12) == 0) { isVendor = true; isIntel = false; }
+                    if (!isVendor) continue;
+
+                    // Found a vendor string. This is in the CPUID handler.
+                    // Log the location.
+                    Log("VMProtect CPUID: vendor string at %p (%s)\r\n",
+                        reinterpret_cast<void*>(pageAddr + k), isIntel ? "Intel" : "AMD");
+
+                    // Now search nearby code for the leaf 7 EBX constant.
+                    // The handler typically does: cmp eax, 7; mov ebx, <constant>
+                    // The constant is 4 bytes. We want to set bit 5 (AVX2 = 0x20).
+                    // Search a window around the vendor string for 4-byte constants
+                    // that look like CPUID leaf 7 EBX values (have BMI1/BMI2 bits set).
+                    // VMProtect's handler is typically within 256 bytes of the string.
+                    const size_t searchStart = (k > 0x200) ? k - 0x200 : 0;
+                    const size_t searchEnd = (k + 12 + 0x200 < 0x1000) ? k + 12 + 0x200 : 0x1000;
+                    for (size_t s = searchStart; s + 4 <= searchEnd; ++s) {
+                        // Check for mov ebx, imm32 pattern: BB <imm32>
+                        if (page[s] == 0xBB) {
+                            const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                            // CPUID leaf 7 EBX has BMI1 (bit 3 = 0x8) and BMI2 (bit 8 = 0x100)
+                            // If this looks like a leaf 7 EBX constant (has BMI bits), patch AVX2
+                            if ((val & 0x108) == 0x108 && !(val & 0x20)) {
+                                // Patch: set AVX2 bit (0x20)
+                                uint32_t patched = val | 0x20;
+                                // Write back using VirtualProtect
+                                DWORD oldProt = 0;
+                                if (DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + s + 1), 4,
+                                    PAGE_READWRITE, &oldProt)) {
+                                    *reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(pageAddr + s + 1)) = patched;
+                                    DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + s + 1), 4,
+                                        static_cast<DWORD>(oldProt), &oldProt);
+                                    Log("VMProtect CPUID: patched AVX2 (0x20) into EBX constant 0x%08X -> 0x%08X at %p\r\n",
+                                        val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
+                                    ++nPatched;
+                                }
+                            }
+                        }
+                        // Also check for mov eax, imm32 followed by mov ebx (c7 C0 = mov eax, imm32)
+                        // or other encodings. Check for cmp eax, 7 (0F F8 07) nearby.
+                        if (page[s] == 0x0F && page[s + 1] == 0xF8 && page[s + 2] == 0x07) {
+                            // cmp eax, 7 found - the next mov ebx is the leaf 7 EBX constant
+                            // Search forward for BB (mov ebx, imm32) within 32 bytes
+                            for (size_t t = s + 3; t + 4 <= s + 35 && t + 4 <= 0x1000; ++t) {
+                                if (page[t] == 0xBB) {
+                                    const uint32_t val = *reinterpret_cast<const uint32_t*>(page + t + 1);
+                                    if ((val & 0x108) == 0x108 && !(val & 0x20)) {
+                                        uint32_t patched = val | 0x20;
+                                        DWORD oldProt = 0;
+                                        if (DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + t + 1), 4,
+                                            PAGE_READWRITE, &oldProt)) {
+                                            *reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(pageAddr + t + 1)) = patched;
+                                            DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + t + 1), 4,
+                                                static_cast<DWORD>(oldProt), &oldProt);
+                                            Log("VMProtect CPUID: patched AVX2 (0x20) into EBX after cmp eax,7: 0x%08X -> 0x%08X at %p\r\n",
+                                                val, patched, reinterpret_cast<void*>(pageAddr + t + 1));
+                                            ++nPatched;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                continue;
+            }
+            ++regionsScanned;
+        }
+        cursor = regionEnd;
+        if (cursor > 0x7FFFFFFFFFF0000ull) break;
+    }
+    return regionsScanned;
+}
+
 // Byte-pattern detection at b[k] (same patterns as the original whole-module scan). `secLen` bounds the
 // lookahead reads, so a pattern straddling the end of the scanned page is still recognised when the rest
 // of the section is (or becomes) decrypted; bytes beyond it are never read.
@@ -5807,6 +5929,17 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
                 else
                     Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
             }
+
+            // VMProtect virtualizes CPUID: no native CPUID instructions exist in the process.
+            // The VM interpreter fakes CPUID results with hardcoded constants. Find the
+            // vendor string ("GenuineIntel"/"AuthenticAMD") in the VM CPUID handler and
+            // patch the leaf 7 EBX constant to set the AVX2 bit (0x20).
+            size_t cpuidPatched = 0;
+            ScanAndPatchVmProtectCpuid(cpuidPatched);
+            if (cpuidPatched > 0)
+                Log("VMProtect CPUID patch: %zu AVX2 constant(s) patched\r\n", cpuidPatched);
+            else
+                Log("VMProtect CPUID patch: no AVX2 constants found (vendor string not found)\r\n");
 
             // Also scan the standard image region (the packer stub's own code may contain traps).
             scanned += ScanDecryptedPages(exe, 256);
