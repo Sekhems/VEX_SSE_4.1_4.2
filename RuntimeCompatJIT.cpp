@@ -5102,13 +5102,17 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
     return scanned;
 }
 
-// Scan executable memory for VMProtect's CPUID vendor strings ("GenuineIntel"/"AuthenticAMD").
-// VMProtect fakes CPUID results with hardcoded constants. The vendor string appears in
-// the CPUID handler for leaf 0 (EDX). The leaf 7 (AVX2) handler has the EBX feature
-// constant nearby. Patch the AVX2 bit (bit 5 = 0x20) into the leaf 7 EBX constant.
+// Scan ALL executable memory for VMProtect's CPUID leaf 7 EBX constant and patch AVX2.
+// VMProtect virtualizes CPUID entirely - no native CPUID, no plain vendor strings.
+// The leaf 7 EBX constant (BMI1|BMI2 = 0x108, without AVX2 = 0x20) is stored somewhere
+// in executable memory, possibly obfuscated but still as a 4-byte value.
+// Search for any 4-byte value with BMI1|BMI2 set and AVX2 unset, patch AVX2 in.
+// Also try XOR-encoded "GenuineIntel"/"AuthenticAMD" with all 256 single-byte keys.
 static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     nPatched = 0;
     size_t regionsScanned = 0;
+
+    // Vendor strings for XOR search
     const uint8_t vendorIntel[12] = { 'G','e','n','u','i','n','e','I','n','t','e','l' };
     const uint8_t vendorAmd[12]   = { 'A','u','t','h','e','n','t','i','c','A','M','D' };
 
@@ -5123,7 +5127,6 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
             if (cursor < 0x10000) break;
             continue;
         }
-        // Scan executable regions of any type
         const bool executable = (mbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE));
         if (!executable) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
@@ -5142,71 +5145,83 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
             if ((mbi2.Protect & PAGE_GUARD)) continue;
             if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
 
-            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            uint8_t* page = reinterpret_cast<uint8_t*>(pageAddr);
             __try {
-                // Search for vendor strings in this page
-                for (size_t k = 0; k + 12 <= 0x1000; ++k) {
-                    bool isVendor = false;
-                    bool isIntel = false;
-                    if (memcmp(page + k, vendorIntel, 12) == 0) { isVendor = true; isIntel = true; }
-                    else if (memcmp(page + k, vendorAmd, 12) == 0) { isVendor = true; isIntel = false; }
-                    if (!isVendor) continue;
-
-                    // Found a vendor string. This is in the CPUID handler.
-                    // Log the location.
-                    Log("VMProtect CPUID: vendor string at %p (%s)\r\n",
-                        reinterpret_cast<void*>(pageAddr + k), isIntel ? "Intel" : "AMD");
-
-                    // Now search nearby code for the leaf 7 EBX constant.
-                    // The handler typically does: cmp eax, 7; mov ebx, <constant>
-                    // The constant is 4 bytes. We want to set bit 5 (AVX2 = 0x20).
-                    // Search a window around the vendor string for 4-byte constants
-                    // that look like CPUID leaf 7 EBX values (have BMI1/BMI2 bits set).
-                    // VMProtect's handler is typically within 256 bytes of the string.
-                    const size_t searchStart = (k > 0x200) ? k - 0x200 : 0;
-                    const size_t searchEnd = (k + 12 + 0x200 < 0x1000) ? k + 12 + 0x200 : 0x1000;
-                    for (size_t s = searchStart; s + 4 <= searchEnd; ++s) {
-                        // Check for mov ebx, imm32 pattern: BB <imm32>
-                        if (page[s] == 0xBB) {
-                            const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
-                            // CPUID leaf 7 EBX has BMI1 (bit 3 = 0x8) and BMI2 (bit 8 = 0x100)
-                            // If this looks like a leaf 7 EBX constant (has BMI bits), patch AVX2
-                            if ((val & 0x108) == 0x108 && !(val & 0x20)) {
-                                // Patch: set AVX2 bit (0x20)
-                                uint32_t patched = val | 0x20;
-                                // Write back using VirtualProtect
-                                DWORD oldProt = 0;
-                                if (DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + s + 1), 4,
-                                    PAGE_READWRITE, &oldProt)) {
-                                    *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(pageAddr + s + 1)) = patched;
-                                    DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + s + 1), 4,
-                                        static_cast<DWORD>(oldProt), &oldProt);
-                                    Log("VMProtect CPUID: patched AVX2 (0x20) into EBX constant 0x%08X -> 0x%08X at %p\r\n",
-                                        val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
-                                    ++nPatched;
-                                }
-                            }
+                // Strategy 1: Search for raw 4-byte leaf 7 EBX constants.
+                // Pattern: (val & 0x108) == 0x108 (BMI1|BMI2) && (val & 0x20) == 0 (no AVX2)
+                // Also require val != 0 and val != 0xFFFFFFFF to reduce false positives.
+                for (size_t k = 0; k + 4 <= 0x1000; ++k) {
+                    const uint32_t val = *reinterpret_cast<const uint32_t*>(page + k);
+                    if ((val & 0x108) == 0x108 && !(val & 0x20) && val != 0 && val != 0xFFFFFFFF) {
+                        // Check: not already patched, and value looks reasonable (has some other bits)
+                        uint32_t patched = val | 0x20;
+                        DWORD oldProt = 0;
+                        if (DirectVirtualProtect(page + k, 4, PAGE_READWRITE, &oldProt)) {
+                            *reinterpret_cast<uint32_t*>(page + k) = patched;
+                            DirectVirtualProtect(page + k, 4, static_cast<DWORD>(oldProt), &oldProt);
+                            Log("VMProtect CPUID: patched AVX2 (0x20) into raw EBX constant 0x%08X -> 0x%08X at %p\r\n",
+                                val, patched, reinterpret_cast<void*>(pageAddr + k));
+                            ++nPatched;
                         }
-                        // Also check for mov eax, imm32 followed by mov ebx (c7 C0 = mov eax, imm32)
-                        // or other encodings. Check for cmp eax, 7 (0F F8 07) nearby.
-                        if (page[s] == 0x0F && page[s + 1] == 0xF8 && page[s + 2] == 0x07) {
-                            // cmp eax, 7 found - the next mov ebx is the leaf 7 EBX constant
-                            // Search forward for BB (mov ebx, imm32) within 32 bytes
-                            for (size_t t = s + 3; t + 4 <= s + 35 && t + 4 <= 0x1000; ++t) {
-                                if (page[t] == 0xBB) {
-                                    const uint32_t val = *reinterpret_cast<const uint32_t*>(page + t + 1);
-                                    if ((val & 0x108) == 0x108 && !(val & 0x20)) {
-                                        uint32_t patched = val | 0x20;
-                                        DWORD oldProt = 0;
-                                        if (DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + t + 1), 4,
-                                            PAGE_READWRITE, &oldProt)) {
-                                            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(pageAddr + t + 1)) = patched;
-                                            DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + t + 1), 4,
-                                                static_cast<DWORD>(oldProt), &oldProt);
-                                            Log("VMProtect CPUID: patched AVX2 (0x20) into EBX after cmp eax,7: 0x%08X -> 0x%08X at %p\r\n",
-                                                val, patched, reinterpret_cast<void*>(pageAddr + t + 1));
-                                            ++nPatched;
-                                        }
+                    }
+                }
+
+                // Strategy 2: Search for XOR-encoded vendor strings (all 256 single-byte keys)
+                for (size_t k = 0; k + 12 <= 0x1000; ++k) {
+                    bool found = false;
+                    bool isIntel = false;
+                    for (uint8_t key = 0; key < 256; ++key) {
+                        if ((page[k] ^ key) == vendorIntel[0] &&
+                            (page[k + 1] ^ key) == vendorIntel[1] &&
+                            (page[k + 2] ^ key) == vendorIntel[2] &&
+                            (page[k + 3] ^ key) == vendorIntel[3] &&
+                            (page[k + 4] ^ key) == vendorIntel[4] &&
+                            (page[k + 5] ^ key) == vendorIntel[5] &&
+                            (page[k + 6] ^ key) == vendorIntel[6] &&
+                            (page[k + 7] ^ key) == vendorIntel[7] &&
+                            (page[k + 8] ^ key) == vendorIntel[8] &&
+                            (page[k + 9] ^ key) == vendorIntel[9] &&
+                            (page[k + 10] ^ key) == vendorIntel[10] &&
+                            (page[k + 11] ^ key) == vendorIntel[11]) {
+                            found = true;
+                            isIntel = true;
+                            break;
+                        }
+                        if ((page[k] ^ key) == vendorAmd[0] &&
+                            (page[k + 1] ^ key) == vendorAmd[1] &&
+                            (page[k + 2] ^ key) == vendorAmd[2] &&
+                            (page[k + 3] ^ key) == vendorAmd[3] &&
+                            (page[k + 4] ^ key) == vendorAmd[4] &&
+                            (page[k + 5] ^ key) == vendorAmd[5] &&
+                            (page[k + 6] ^ key) == vendorAmd[6] &&
+                            (page[k + 7] ^ key) == vendorAmd[7] &&
+                            (page[k + 8] ^ key) == vendorAmd[8] &&
+                            (page[k + 9] ^ key) == vendorAmd[9] &&
+                            (page[k + 10] ^ key) == vendorAmd[10] &&
+                            (page[k + 11] ^ key) == vendorAmd[11]) {
+                            found = true;
+                            isIntel = false;
+                            break;
+                        }
+                    }
+                    if (found) {
+                        Log("VMProtect CPUID: XOR-encoded vendor string at %p (%s)\r\n",
+                            reinterpret_cast<void*>(pageAddr + k), isIntel ? "Intel" : "AMD");
+                        // Search nearby for mov ebx, imm32 with BMI bits
+                        const size_t searchStart = (k > 0x200) ? k - 0x200 : 0;
+                        const size_t searchEnd = (k + 12 + 0x200 < 0x1000) ? k + 12 + 0x200 : 0x1000;
+                        for (size_t s = searchStart; s + 4 <= searchEnd; ++s) {
+                            if (page[s] == 0xBB) {
+                                const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                                if ((val & 0x108) == 0x108 && !(val & 0x20)) {
+                                    uint32_t patched = val | 0x20;
+                                    DWORD oldProt = 0;
+                                    if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                                        *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
+                                        DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                        Log("VMProtect CPUID: patched AVX2 (0x20) into EBX after XOR vendor: 0x%08X -> 0x%08X at %p\r\n",
+                                            val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
+                                        ++nPatched;
                                     }
                                 }
                             }
