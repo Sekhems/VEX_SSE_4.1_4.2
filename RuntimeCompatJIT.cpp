@@ -5537,40 +5537,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         rcjit::g_self = instance;
         DisableThreadLibraryCalls(instance); //Только для инжектора exe
-        // ВАЖНО: НЕ вызываем RuntimeCompatJIT_Initialize() здесь.
-        //
-        // DllMain выполняется под loader lock. RuntimeCompatJIT_Initialize делает
-        // вещи, которые под этой блокировкой делать нельзя:
-        //   - CreateThread (worker + пометка потока);
-        //   - AddVectoredExceptionHandler;
-        //   - VirtualProtect + запись в IAT процесса;
-        //   - VirtualProtect + запись 0xCC в код (.text);
-        //   - VirtualAlloc + memcpy в 37 МБ региона.
-        // Это даёт дедлоки, а при FreeLibrary — падение worker-потока
-        // (его код уже выгружен), что и убивает процесс-инжектор.
-        //
-        // RuntimeCompatJIT_Initialize вызывается ЯВНО инжектором через
-        // CreateRemoteThread после LoadLibrary (см. RemoteCallInitialize),
-        // когда loader lock уже отпущен. При статическом импорте DLL нужно
-        // так же вызвать RuntimeCompatJIT_Initialize() вручную.
+      
     }
     return TRUE;
 }
-
-
-
-
-
-
-
-
-
-
-
-//Так была раньше 
-//BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
-//if (reason == DLL_PROCESS_ATTACH) { rcjit::g_self = instance; DisableThreadLibraryCalls(instance); }
-//return TRUE;
-//}
-
-
