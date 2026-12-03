@@ -4998,7 +4998,7 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
             if (cursor < 0x10000 || cursor > 0x7FFFFFFFFFF0000ull) break;
             continue;
         }
-        if (mbi.Type != MEM_PRIVATE) {
+        if (mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
@@ -5780,6 +5780,22 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
                     vmScanned, vmCpuid, vmXgetbv, vmTz, vmLz);
             else
                 Log("VM stub scan: %zu page(s), no traps found\r\n", vmScanned);
+
+            // VMProtect VM interpreter: scan executable MEM_PRIVATE regions for native CPUID/XGETBV.
+            // Run synchronously in RunEntryScan (game is paused on entry trap) so traps are
+            // installed BEFORE the game resumes and checks CPUID. Fast pattern search makes
+            // this fast enough to not block the game.
+            if (!g_allPrivateScanned) {
+                Log("ALL private regions scan: starting (executable only, synchronous)\r\n");
+                size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
+                const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
+                g_allPrivateScanned = 1;
+                if (allCpuid + allXgetbv + allTz + allLz > 0)
+                    Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                        allScanned, allCpuid, allXgetbv, allTz, allLz);
+                else
+                    Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
+            }
 
             // Also scan the standard image region (the packer stub's own code may contain traps).
             scanned += ScanDecryptedPages(exe, 256);
