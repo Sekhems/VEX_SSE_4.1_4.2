@@ -5176,10 +5176,10 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                                 uint32_t patched = val | 0x20;
                                 // Write back using VirtualProtect
                                 DWORD oldProt = 0;
-                                if (DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + s + 1), 4,
+                                if (DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + s + 1), 4,
                                     PAGE_READWRITE, &oldProt)) {
-                                    *reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(pageAddr + s + 1)) = patched;
-                                    DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + s + 1), 4,
+                                    *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(pageAddr + s + 1)) = patched;
+                                    DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + s + 1), 4,
                                         static_cast<DWORD>(oldProt), &oldProt);
                                     Log("VMProtect CPUID: patched AVX2 (0x20) into EBX constant 0x%08X -> 0x%08X at %p\r\n",
                                         val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
@@ -5198,10 +5198,10 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                                     if ((val & 0x108) == 0x108 && !(val & 0x20)) {
                                         uint32_t patched = val | 0x20;
                                         DWORD oldProt = 0;
-                                        if (DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + t + 1), 4,
+                                        if (DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + t + 1), 4,
                                             PAGE_READWRITE, &oldProt)) {
-                                            *reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(pageAddr + t + 1)) = patched;
-                                            DirectVirtualProtect(const_cast<uint8_t*>(pageAddr + t + 1), 4,
+                                            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(pageAddr + t + 1)) = patched;
+                                            DirectVirtualProtect(reinterpret_cast<uint8_t*>(pageAddr + t + 1), 4,
                                                 static_cast<DWORD>(oldProt), &oldProt);
                                             Log("VMProtect CPUID: patched AVX2 (0x20) into EBX after cmp eax,7: 0x%08X -> 0x%08X at %p\r\n",
                                                 val, patched, reinterpret_cast<void*>(pageAddr + t + 1));
