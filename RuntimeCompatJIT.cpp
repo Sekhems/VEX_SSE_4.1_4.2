@@ -5118,6 +5118,34 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     const uintptr_t selfBase = reinterpret_cast<uintptr_t>(selfMod);
     const uintptr_t selfEnd = selfBase + 0x100000;
 
+    // Collect system DLL ranges to exclude from the scan.
+    // The hypervisor must only patch VMProtect-packed game code, NOT system
+    // libraries where "mov eax, <leaf>" appears in normal (non-VM) code.
+    // Patching system DLLs corrupts them and causes crashes.
+    struct ModRange { uintptr_t base, end; };
+    ModRange sysMods[16]{};
+    size_t sysModCount = 0;
+    const wchar_t* sysNames[] = { L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll",
+                                   L"api-ms-win-core-path-l1-1-0.dll", L"user32.dll",
+                                   L"gdi32.dll", L"comdlg32.dll", L"shell32.dll",
+                                   L"msvcrt.dll", L"vcruntime140.dll", L"vcruntime140_1.dll",
+                                   L"ucrtbase.dll", L"ucrtbase.dll", L"dbghelp.dll",
+                                   L"psapi.dll", L"winhttp.dll" };
+    for (const wchar_t* name : sysNames) {
+        HMODULE m = GetModuleHandleW(name);
+        if (m) {
+            uintptr_t b = reinterpret_cast<uintptr_t>(m);
+            sysMods[sysModCount].base = b;
+            sysMods[sysModCount].end = b + 0x200000;  // generous upper bound
+            ++sysModCount;
+        }
+    }
+    auto inSystemMod = [&](uintptr_t addr) noexcept -> bool {
+        for (size_t i = 0; i < sysModCount; ++i)
+            if (addr >= sysMods[i].base && addr < sysMods[i].end) return true;
+        return false;
+    };
+
     // Compute the expected result for a given leaf/sub and return the patched value.
     // reg: 0=EAX, 1=EBX, 2=ECX, 3=EDX. Returns true if the value should be patched.
     auto computePatch = [](uint32_t leaf, uint32_t sub, int reg, uint32_t curVal, uint32_t& newVal) noexcept -> bool {
@@ -5182,6 +5210,11 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
             continue;
         }
         if (cursor >= 0x180000 && cursor < 0x190000) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        // Skip system DLLs - patching them corrupts Windows internals
+        if (inSystemMod(reinterpret_cast<uintptr_t>(mbi.BaseAddress))) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
