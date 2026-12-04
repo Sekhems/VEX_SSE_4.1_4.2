@@ -1,0 +1,294 @@
+RuntimeCompatJIT init: host SSE4.2=1
+FindNtPV: export RVA=0x160050 stubAddr=00007FF966B20050 first3=4C 8B D1
+FindNtPV: export NOT detoured, scanning directly
+FindNtPV: export stub first 32 bytes: 4C 8B D1 B8 50 00 00 00 F6 04 25 08 03 FE 7F 01
+FindNtPV: export stub bytes 16-31: 75 03 0F 05 C3 CD 2E C3 0F 1F 84 00 00 00 00 00
+FindNtPV: mov r10,rcx + B8 detected, num=80, using original stub directly
+direct syscall: original stub found at 00007FF966B20050 but tail bytes invalid (F6 04 25), falling back to self-built
+direct syscall: VirtualAlloc returned 0000000000180000 for self-built stub
+direct syscall: NtProtectVirtualMemory syscall stub built (num=80, using self-built stub)
+init: syscall stub ready, continuing...
+init: cpuid done, before TlsAlloc
+init: before VirtualAlloc YMM shadow
+init: before InstallFmaHelper
+init: before AddVectoredExceptionHandler
+hook counters: ipfpAvx=0 ipfpAvx2=0 gexsf=0
+hooked import IsProcessorFeaturePresent
+main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000287000 ldr=00007FF966B908A0 listFlink=0000000000594690 entry=0000000000594690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000287000 ldr=00007FF966B908A0 listFlink=0000000000594690 entry=0000000000594690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry watchpoint diag: tid=8180 rip=00007FF966A9FBC0
+entry watchpoint diag: tid=5948 rip=00007FF966B23314
+entry watchpoint diag: tid=6432 rip=00007FF966B23314
+entry watchpoint diag: tid=5832 rip=00007FF966B23314
+entry watchpoint diag: tid=7620 rip=00007FF966B215B4
+entry watchpoint diag: 5 thread(s), 0 with exe RIP, realEntry=0000000000000000
+entry watchpoint arm: tid=8180 rip=00007FF966A9FBC0 armed
+entry watchpoint arm: tid=5948 rip=00007FF966B23314 armed
+entry watchpoint arm: tid=6432 rip=00007FF966B23314 armed
+entry watchpoint arm: tid=5832 rip=00007FF966B23314 armed
+entry watchpoint arm: tid=7620 rip=00007FF966B215B4 armed
+entry watchpoints armed: entry=000000015DE26000 watch=0000000140001000..0000000140002000 (5/5 thread(s))
+PEB read: [0] dllBase=0000000140000000 entryPoint=000000015DE26000
+PEB read: entry=000000015DE26000 (peb=0000000000287000 ldr=00007FF966B908A0 listFlink=0000000000594690 entry=0000000000594690)
+entry watch range: entry found via PEB LDR list at 000000015DE26000
+entry watch range: entry outside image; entry region=000000015DE26000..000000015DE27000 (watchpoints cover image region)
+entry watch range: base=0000000140000000 entry=000000015DE26000 imageEnd=0000000149036000 watch=0000000140001000 watchEnd=0000000149036000
+entry trap (0xCC) installed at 000000015DE26000
+TryInstallTrapAt: RVA 0x16337 - walk ended at 0x40016338 (not instruction boundary)
+TryInstallTrapAt: RVA 0x238CC - walk ended at 0x400238CE (not instruction boundary)
+TryInstallTrapAt: RVA 0x23AA2 - walk ended at 0x40023AA6 (not instruction boundary)
+TryInstallTrapAt: RVA 0x23AC6 - walk ended at 0x40023AC7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x23B5C - walk ended at 0x40023B5F (not instruction boundary)
+TryInstallTrapAt: RVA 0x3F57B - decoded mnemonic 0x1B4 != want 0x324
+TryInstallTrapAt: RVA 0x3FA91 - walk ended at 0x4003FA93 (not instruction boundary)
+TryInstallTrapAt: RVA 0x3FDAB - walk ended at 0x4003FDAF (not instruction boundary)
+TryInstallTrapAt: RVA 0x3FF0B - walk ended at 0x4003FF0F (not instruction boundary)
+inline hook: kernelbase!IsProcessorFeaturePresent
+entry scan: entry region=000000015DE26000..000000015DE27000 (1 pages)
+VM stub scan: 0 page(s), no traps found
+ALL private regions scan: starting (executable only, synchronous)
+ALL private regions scan: 516 page(s), no traps found
+VMProtect CPUID hypervisor: leaf=0x00000007 reg=3 patched 0x42EB09ED -> 0x42EB08E1 at 000000015CA1F98E
+VMProtect CPUID hypervisor: leaf=0x00000001 reg=2 patched 0x00000001 -> 0x3C401001 at 000000015CA235BD
+VMProtect CPUID hypervisor: leaf=0x00000001 reg=2 patched 0x4800005E -> 0x7C40105E at 000000015CA24464
+VMProtect CPUID hypervisor: leaf=0x00000001 reg=2 patched 0x00000004 -> 0x3C401004 at 000000015CA24854
+VMProtect hypervisor scan: 4 CPUID/XGETBV constant(s) patched across 568 region(s)
+VMProtect CPUID patch: 4 AVX2 constant(s) patched
+TryInstallTrapAt: RVA 0xF6FCA - walk ended at 0x400F6FCF (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0xF6FCA - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+TryInstallTrapAt: RVA 0x127F02 - walk ended at 0x40127F05 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x127F02 - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+TryInstallTrapAt: RVA 0x16A3E3 >= EndAddress 0x16A0A3 (Begin=0x169F20)
+TryInstallTrapAt: RVA 0x16A4F2 >= EndAddress 0x16A0A3 (Begin=0x169F20)
+TryInstallTrapAt: RVA 0x1716A6 - walk ended at 0x401716A8 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171A50 - decoded mnemonic 0x6B != want 0x324
+TryInstallTrapAt: RVA 0x171AB0 - walk ended at 0x40171AB1 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171BD2 - decoded mnemonic 0x299 != want 0x324
+TryInstallTrapAt: RVA 0x171D2E - walk ended at 0x40171D30 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171F70 - walk ended at 0x40171F75 (not instruction boundary)
+TryInstallTrapAt: RVA 0x171402 - walk ended at 0x40171403 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1891D5 - walk ended at 0x401891D6 (not instruction boundary)
+entry scan: 257 decrypted page(s) trap-scanned
+entry watchpoints (DR0/DR2/DR3) disarmed
+entry scan: entry region=000000015DE26000..000000015DE27000 (1 pages)
+VM stub scan: 0 page(s), no traps found
+ALL private regions scan: starting (executable only, synchronous)
+TryInstallTrapAt: RVA 0x1A261F - walk ended at 0x401A2623 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A2761 - walk ended at 0x401A2764 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A28A3 - walk ended at 0x401A28A7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A29E5 - walk ended at 0x401A29E7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1A2B1F >= EndAddress 0x1A2AF4 (Begin=0x1A29E0)
+ALL private regions scan: starting (executable only, periodic)
+ALL private regions scan: 0 page(s), no traps found
+scan module amd_fidelityfx_loader_dx12.dll @ 00007FF957E60000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x22B8 - walk ended at 0x57E622B9 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x22B8 - both TryInstallTrapAt and DecodeOnly failed (nrf=51)
+TryInstallTrapAt: RVA 0x22FC - decoded mnemonic 0x1F != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x22FC - both TryInstallTrapAt and DecodeOnly failed (nrf=51)
+TryInstallTrapAt: RVA 0x2400 >= EndAddress 0x23D9 (Begin=0x2144)
+DetectAndInstallAt: CPUID pattern at RVA 0x2400 - both TryInstallTrapAt and DecodeOnly failed (nrf=51)
+TryInstallTrapAt: RVA 0x244A >= EndAddress 0x23D9 (Begin=0x2144)
+DetectAndInstallAt: CPUID pattern at RVA 0x244A - both TryInstallTrapAt and DecodeOnly failed (nrf=51)
+TryInstallTrapAt: RVA 0x246A >= EndAddress 0x2462 (Begin=0x2460)
+DetectAndInstallAt: CPUID pattern at RVA 0x246A - both TryInstallTrapAt and DecodeOnly failed (nrf=51)
+TryInstallTrapAt: RVA 0x2522 >= EndAddress 0x2518 (Begin=0x2500)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module amd_ags_x64.dll @ 00007FF94F400000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x7FDA - decoded mnemonic 0x31B != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x7FDA - both TryInstallTrapAt and DecodeOnly failed (nrf=530)
+TryInstallTrapAt: RVA 0x8020 - walk ended at 0x4F408021 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x8020 - both TryInstallTrapAt and DecodeOnly failed (nrf=530)
+TryInstallTrapAt: RVA 0x8152 >= EndAddress 0x8121 (Begin=0x8120)
+DetectAndInstallAt: CPUID pattern at RVA 0x8152 - both TryInstallTrapAt and DecodeOnly failed (nrf=530)
+TryInstallTrapAt: RVA 0x81B4 - walk ended at 0x4F4081B6 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x81B4 - both TryInstallTrapAt and DecodeOnly failed (nrf=530)
+TryInstallTrapAt: RVA 0x81EE - walk ended at 0x4F4081EF (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x81EE - both TryInstallTrapAt and DecodeOnly failed (nrf=530)
+TryInstallTrapAt: RVA 0x82C0 - walk ended at 0x4F4082C2 (not instruction boundary)
+TryInstallTrapAt: RVA 0x192F2 - walk ended at 0x4F4192F4 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x192F2 - both TryInstallTrapAt and DecodeOnly failed (nrf=530)
+TryInstallTrapAt: RVA 0x1932E - walk ended at 0x4F41932F (not instruction boundary)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module DSTORAGE.dll @ 00007FF94EB30000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x153F2 - walk ended at 0x4EB453F5 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x153F2 - both TryInstallTrapAt and DecodeOnly failed (nrf=562)
+TryInstallTrapAt: RVA 0x1542E - walk ended at 0x4EB45432 (not instruction boundary)
+TryInstallTrapAt: RVA 0x173B6 - walk ended at 0x4EB473B8 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x173B6 - both TryInstallTrapAt and DecodeOnly failed (nrf=562)
+TryInstallTrapAt: RVA 0x17404 - walk ended at 0x4EB47405 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x17404 - both TryInstallTrapAt and DecodeOnly failed (nrf=562)
+TryInstallTrapAt: RVA 0x17524 - walk ended at 0x4EB47525 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x17524 - both TryInstallTrapAt and DecodeOnly failed (nrf=562)
+TryInstallTrapAt: RVA 0x175E2 - walk ended at 0x4EB475E4 (not instruction boundary)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxell.dll @ 00007FF928080000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x3CBC6 >= EndAddress 0x3C568 (Begin=0x3C52C)
+DetectAndInstallAt: CPUID pattern at RVA 0x3CBC6 - both TryInstallTrapAt and DecodeOnly failed (nrf=775)
+TryInstallTrapAt: RVA 0x3CC14 >= EndAddress 0x3C568 (Begin=0x3C52C)
+DetectAndInstallAt: CPUID pattern at RVA 0x3CC14 - both TryInstallTrapAt and DecodeOnly failed (nrf=775)
+TryInstallTrapAt: RVA 0x3CD1E >= EndAddress 0x3C568 (Begin=0x3C52C)
+DetectAndInstallAt: CPUID pattern at RVA 0x3CD1E - both TryInstallTrapAt and DecodeOnly failed (nrf=775)
+TryInstallTrapAt: RVA 0x3CDDC >= EndAddress 0x3C568 (Begin=0x3C52C)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module GFSDK_Aftermath_Lib.x64.dll @ 00007FF921120000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x8973A - walk ended at 0x211A973B (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x8973A - both TryInstallTrapAt and DecodeOnly failed (nrf=3822)
+TryInstallTrapAt: RVA 0x166616 - walk ended at 0x2128661A (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x166616 - both TryInstallTrapAt and DecodeOnly failed (nrf=3822)
+TryInstallTrapAt: RVA 0x166664 - decoded mnemonic 0x18C != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x166664 - both TryInstallTrapAt and DecodeOnly failed (nrf=3822)
+TryInstallTrapAt: RVA 0x16676E - decoded mnemonic 0x47 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x16676E - both TryInstallTrapAt and DecodeOnly failed (nrf=3822)
+TryInstallTrapAt: RVA 0x16682C >= EndAddress 0x1667C4 (Begin=0x166788)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module upc_r2_loader64.dll @ 00007FF9277B0000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x36FA - walk ended at 0x277B36FD (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x36FA - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x373A - decoded mnemonic 0x1B4 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x373A - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x11A74 - walk ended at 0x277C1A75 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x11A74 - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x6B76D - walk ended at 0x2781B76E (not instruction boundary)
+TryInstallTrapAt: RVA 0x6B7E1 - walk ended at 0x2781B7E4 (not instruction boundary)
+TryInstallTrapAt: RVA 0x6BA29 - walk ended at 0x2781BA2A (not instruction boundary)
+TryInstallTrapAt: RVA 0x6BC2D - decoded mnemonic 0x47 != want 0x324
+TryInstallTrapAt: RVA 0x6D6C8 - walk ended at 0x2781D6C9 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x6D6C8 - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x6D70C - decoded mnemonic 0x1B4 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x6D70C - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x6D810 - walk ended at 0x2781D814 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x6D810 - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x6D85A - decoded mnemonic 0x1B4 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x6D85A - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x6D87A - walk ended at 0x2781D87C (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x6D87A - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x6D932 - walk ended at 0x2781D935 (not instruction boundary)
+TryInstallTrapAt: RVA 0x89B92 - walk ended at 0x27839B93 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x89B92 - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x8DCCE - walk ended at 0x2783DCCF (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x8DCCE - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x8DD10 - decoded mnemonic 0x31B != want 0x6E9
+TryInstallTrapAt: RVA 0x8DD84 - decoded mnemonic 0x1B4 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x8DD84 - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+TryInstallTrapAt: RVA 0x8DDA0 - walk ended at 0x2783DDA5 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x8DDA0 - both TryInstallTrapAt and DecodeOnly failed (nrf=2272)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess_fg.dll @ 00007FF918D50000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x99A6E - walk ended at 0x18DE9A74 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x99A6E - both TryInstallTrapAt and DecodeOnly failed (nrf=5877)
+TryInstallTrapAt: RVA 0x15D01A - walk ended at 0x18EAD01B (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x15D01A - both TryInstallTrapAt and DecodeOnly failed (nrf=5877)
+TryInstallTrapAt: RVA 0x1FDDA6 >= EndAddress 0x1FDD8D (Begin=0x1FDC60)
+DetectAndInstallAt: CPUID pattern at RVA 0x1FDDA6 - both TryInstallTrapAt and DecodeOnly failed (nrf=5877)
+TryInstallTrapAt: RVA 0x1FDDF4 - decoded mnemonic 0x299 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x1FDDF4 - both TryInstallTrapAt and DecodeOnly failed (nrf=5877)
+TryInstallTrapAt: RVA 0x1FDEFE - decoded mnemonic 0x47 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x1FDEFE - both TryInstallTrapAt and DecodeOnly failed (nrf=5877)
+TryInstallTrapAt: RVA 0x1FDFBC >= EndAddress 0x1FDFB0 (Begin=0x1FDF80)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module Steam64.dll @ 00007FF94F3F0000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+scan module libxess.dll @ 00007FF91A340000
+hooked import IsProcessorFeaturePresent
+TryInstallTrapAt: RVA 0x313416 >= EndAddress 0x313399 (Begin=0x3131F8)
+DetectAndInstallAt: CPUID pattern at RVA 0x313416 - both TryInstallTrapAt and DecodeOnly failed (nrf=10943)
+TryInstallTrapAt: RVA 0x313464 >= EndAddress 0x313399 (Begin=0x3131F8)
+DetectAndInstallAt: CPUID pattern at RVA 0x313464 - both TryInstallTrapAt and DecodeOnly failed (nrf=10943)
+TryInstallTrapAt: RVA 0x31356E - walk ended at 0x1A653572 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x31356E - both TryInstallTrapAt and DecodeOnly failed (nrf=10943)
+TryInstallTrapAt: RVA 0x31362C - walk ended at 0x1A653632 (not instruction boundary)
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+TryInstallTrapAt: RVA 0x1B512A - walk ended at 0x401B512D (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x1B512A - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+ALL private regions scan: starting (executable only, periodic)
+ALL private regions scan: 0 page(s), no traps found
+ALL private regions scan: starting (executable only, periodic)
+ALL private regions scan: 0 page(s), no traps found
+ALL private regions scan: starting (executable only, periodic)
+ALL private regions scan: 0 page(s), no traps found
+ALL private regions scan: starting (executable only, periodic)
+ALL private regions scan: 0 page(s), no traps found
+ALL private regions scan: starting (executable only, periodic)
+ALL private regions scan: 0 page(s), no traps found
+ALL private regions scan: starting (executable only, periodic)
+ALL private regions scan: 256 page(s), no traps found
+VMProtect hypervisor scan: no CPUID/XGETBV constants patched (568 region(s) scanned)
+VMProtect CPUID patch: no AVX2 constants found (vendor string not found)
+TryInstallTrapAt: RVA 0x1C8468 - walk ended at 0x401C846C (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C84D2 - walk ended at 0x401C84D6 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C95A0 - walk ended at 0x401C95A8 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C966E - walk ended at 0x401C9670 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C97C4 - walk ended at 0x401C97C8 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1C99CC - walk ended at 0x401C99D1 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1CA1CE - walk ended at 0x401CA1D0 (not instruction boundary)
+TryInstallTrapAt: RVA 0x1CA2FA - walk ended at 0x401CA2FD (not instruction boundary)
+TryInstallTrapAt: RVA 0x234798 - walk ended at 0x4023479B (not instruction boundary)
+TryInstallTrapAt: RVA 0x23486E >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234A50 >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234C00 >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234C60 >= EndAddress 0x23480A (Begin=0x234770)
+TryInstallTrapAt: RVA 0x234DA6 >= EndAddress 0x234D82 (Begin=0x234CC0)
+TryInstallTrapAt: RVA 0x238369 >= EndAddress 0x238337 (Begin=0x238300)
+TryInstallTrapAt: RVA 0x2533AE - walk ended at 0x402533B1 (not instruction boundary)
+TryInstallTrapAt: RVA 0x254962 - walk ended at 0x40254963 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2549C4 - walk ended at 0x402549CB (not instruction boundary)
+TryInstallTrapAt: RVA 0x254A20 - walk ended at 0x40254A23 (not instruction boundary)
+TryInstallTrapAt: RVA 0x26811C - decoded mnemonic 0x6B != want 0x324
+TryInstallTrapAt: RVA 0x26832E - walk ended at 0x4026832F (not instruction boundary)
+TryInstallTrapAt: RVA 0x268756 - decoded mnemonic 0x1B4 != want 0x324
+TryInstallTrapAt: RVA 0x26D11D - walk ended at 0x4026D11E (not instruction boundary)
+TryInstallTrapAt: RVA 0x286C34 - walk ended at 0x40286C37 (not instruction boundary)
+TryInstallTrapAt: RVA 0x286D36 - walk ended at 0x40286D37 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2883B0 - decoded mnemonic 0x6EB != want 0x324
+TryInstallTrapAt: RVA 0x28843A - walk ended at 0x4028843E (not instruction boundary)
+TryInstallTrapAt: RVA 0x288484 - walk ended at 0x40288486 (not instruction boundary)
+TryInstallTrapAt: RVA 0x288546 - decoded mnemonic 0x47 != want 0x324
+TryInstallTrapAt: RVA 0x2885A4 - decoded mnemonic 0x9 != want 0x324
+TryInstallTrapAt: RVA 0x288650 - decoded mnemonic 0x299 != want 0x324
+TryInstallTrapAt: RVA 0x288714 - walk ended at 0x40288716 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2887A0 - decoded mnemonic 0x6B != want 0x324
+TryInstallTrapAt: RVA 0x288F26 - walk ended at 0x40288F29 (not instruction boundary)
+TryInstallTrapAt: RVA 0x288FA4 - walk ended at 0x40288FA7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x28929A - walk ended at 0x4028929C (not instruction boundary)
+TryInstallTrapAt: RVA 0x289360 - walk ended at 0x40289364 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2893E6 - walk ended at 0x402893E7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x289470 - walk ended at 0x40289472 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2894D6 - walk ended at 0x402894D7 (not instruction boundary)
+TryInstallTrapAt: RVA 0x28955A - walk ended at 0x4028955E (not instruction boundary)
+TryInstallTrapAt: RVA 0x28E8DE - walk ended at 0x4028E8E1 (not instruction boundary)
+DetectAndInstallAt: CPUID pattern at RVA 0x28E8DE - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+TryInstallTrapAt: RVA 0x29A6BA - decoded mnemonic 0x47 != want 0x78
+DetectAndInstallAt: CPUID pattern at RVA 0x29A6BA - both TryInstallTrapAt and DecodeOnly failed (nrf=340460)
+TryInstallTrapAt: RVA 0x2C7103 - decoded mnemonic 0x18C != want 0x324
+TryInstallTrapAt: RVA 0x2C7214 >= EndAddress 0x2C71C5 (Begin=0x2C7000)
+TryInstallTrapAt: RVA 0x2C7ECA - decoded mnemonic 0x1B4 != want 0x324
+TryInstallTrapAt: RVA 0x2C7EDC - walk ended at 0x402C7EDD (not instruction boundary)
+TryInstallTrapAt: RVA 0x2C80D4 - walk ended at 0x402C80D6 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2C94C4 - walk ended at 0x402C94C6 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2C99FA - decoded mnemonic 0x31B != want 0x324
+TryInstallTrapAt: RVA 0x2C9A4C - walk ended at 0x402C9A4E (not instruction boundary)
+TryInstallTrapAt: RVA 0x2C9BC2 - walk ended at 0x402C9BC3 (not instruction boundary)
+TryInstallTrapAt: RVA 0x2C9C20 - walk ended at 0x402C9C24 (not instruction boundary)
+entry scan: 256 decrypted page(s) trap-scanned
+ALL private regions scan: 0 page(s), no traps found
+scan module voices38.dll @ 000000003B400000
+module voices38.dll looks packed; incremental scan armed
+scan module dbdata.dll @ 00007FF95E8B0000
+trap scan: cpuid=0 xgetbv=0 tzcnt=0 lzcnt=0
+ALL private regions scan: starting (executable only, periodic)
