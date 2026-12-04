@@ -5175,18 +5175,23 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                 if (reg == 0 || reg == 1 || reg == 2 || reg == 3) newVal = 0;
             } else {
                 if (reg == 1) {
-                    // EBX must have BMI1 (0x8) + BMI2 (0x100) to be a real leaf 7 result
-                    if ((curVal & 0x8) && (curVal & 0x100)) {
+                    // Patch EBX for leaf 7: add BMI1, BMI2, AVX2; clear AVX-512.
+                    // Don't require pre-existing BMI bits - VMProtect may return
+                    // incomplete values. Just skip obviously random constants.
+                    bool plausible = (curVal != 0 && curVal != 0xFFFFFFFF &&
+                                      (curVal & 0xFFF) != 0xABAB && (curVal & 0xFFF00000) != 0xABAB0000);
+                    if (plausible) {
                         newVal |= (1u << 3) | (1u << 8);
                         if (g_spoofAvx2) newVal |= (1u << 5);
                         newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
                     }
                 } else if (reg == 2) {
-                    // ECX: clear AVX-512 bits only if there are some plausible bits
+                    // ECX: clear AVX-512 bits
                     if (curVal != 0 && curVal != 0xFFFFFFFF) {
                         newVal &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
                     }
                 } else if (reg == 3) {
+                    // EDX: clear AVX-512 bits
                     if (curVal != 0 && curVal != 0xFFFFFFFF) {
                         newVal &= ~((1u << 2) | (1u << 3) | (1u << 8));
                     }
@@ -5207,18 +5212,10 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
         return newVal != curVal;
     };
 
-    // Only scan the main game executable's address range.
-    // VMProtect packs only the main exe; external DLLs (libxess, GFSDK, Steam64, etc.)
-    // are normal PE files where "mov eax, <leaf>" appears in ordinary code - patching
-    // them corrupts the game. Game exe + VM stub region are in the low address space
-    // (0x140000000 .. 0x160000000), while all DLLs load at 0x7FF9...+ .
-    const uintptr_t scanLowMin = 0x0000000140000000ull;  // game exe base (from PEB)
-    const uintptr_t scanHighMax = 0x0000000160000000ull; // game exe + VM stub upper bound
-
-    for (uintptr_t cursor = scanLowMin; cursor < scanHighMax; ) {
+    for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
-            cursor += 0x10000000ull;
+            cursor += 0x100000000ull;
             continue;
         }
         if (mbi.State != MEM_COMMIT) {
