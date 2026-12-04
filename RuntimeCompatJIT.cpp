@@ -4708,6 +4708,14 @@ const bool isExe = (ti.modBase == 0 || ti.modBase == g_exeBase);
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
         if (!RestoreTrapAt(addr)) return EXCEPTION_CONTINUE_SEARCH;
         RunEntryScan(addr);
+        // ArmVmStubWatchpoints sets DR2/DR3 via SetThreadContext on all threads, but the VEH
+        // framework applies ep->ContextRecord on EXCEPTION_CONTINUE_EXECUTION. Set them directly
+        // here so the current thread's context has the VM stub write watchpoints armed (DR0 cleared).
+        ep->ContextRecord->Dr0 = 0;
+        uint32_t dr7 = ep->ContextRecord->Dr7 & ~(0x1u | 0x60010u | 0x180040u);
+        if (g_vmStubWatchPages[0]) { ep->ContextRecord->Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]); dr7 |= 0x60010u; }
+        if (g_vmStubWatchPages[1]) { ep->ContextRecord->Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]); dr7 |= 0x180040u; }
+        ep->ContextRecord->Dr7 = dr7;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     case kTrapTzcnt:
@@ -7429,7 +7437,16 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         // If a scan is already in flight (RunEntryScan returned false), this thread's firing bits were
         // cleared but nothing re-armed it -> re-arm from the current window so it is not deaf to the
         // next decryption write.
-        if (!RunEntryScan(trigger)) RearmThreadWatchpoints(ep->ContextRecord);
+        RunEntryScan(trigger);
+        // ArmVmStubWatchpoints sets DR2/DR3 via SetThreadContext, but the VEH framework applies
+        // ep->ContextRecord on EXCEPTION_CONTINUE_EXECUTION. Set the VM stub watchpoints directly
+        // here so the current thread's context is correct (DR0 already cleared above).
+        if (g_vmStubWatchArmed && ep->ContextRecord) {
+            uint32_t dr7 = ep->ContextRecord->Dr7 & ~(0x60010u | 0x180040u);
+            if (g_vmStubWatchPages[0]) { ep->ContextRecord->Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]); dr7 |= 0x60010u; }
+            if (g_vmStubWatchPages[1]) { ep->ContextRecord->Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]); dr7 |= 0x180040u; }
+            ep->ContextRecord->Dr7 = dr7;
+        }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) {
