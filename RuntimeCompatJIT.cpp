@@ -5404,6 +5404,21 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     return regionsScanned;
 }
 
+// Safe 4-byte read that tolerates access violations (VMProtect may change page protection
+// during re-encryption). Extracted as a separate function because __try cannot be used
+// in functions that contain C++ objects requiring destruction.
+static uint32_t SafeReadU32(uintptr_t addr) noexcept {
+    uint32_t val = 0;
+    __try {
+        val = *reinterpret_cast<const uint32_t*>(addr);
+    } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+                 GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
+                 GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return 0;
+    }
+    return val;
+}
+
 // Verify all tracked patched sites. VMProtect re-encrypts/restores the patched constants
 // when the VM re-enters. Read each tracked address; if the value differs from what we wrote,
 // re-patch it immediately. This is O(n) over patched sites (not a full memory scan), so it
@@ -5419,18 +5434,12 @@ static size_t VerifyAndRepatchSites() noexcept {
         ReleaseSRWLockShared(&g_patchSitesLock);
     }
     for (const PatchSite& site : snapshot) {
-        uint32_t curVal = 0;
-        bool readOk = false;
-        __try {
-            curVal = *reinterpret_cast<const uint32_t*>(site.addr);
-            readOk = true;
-        } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-                     GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
-                     GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            // Read failed - VMProtect may have changed page protection during re-encryption.
-            // Still try to write the expected value; DirectVirtualProtect will fix the protection.
-        }
-        if (readOk && curVal == site.expected) continue;  // still patched, nothing to do
+        const uint32_t curVal = SafeReadU32(site.addr);
+        // If read returned 0 (AV or unmapped), we still try to patch — DirectVirtualProtect
+        // will fix the protection and the write will succeed. If read returned a valid value
+        // that matches expected, skip. If read returned a valid value that differs, VMProtect
+        // restored the original — re-patch.
+        if (curVal == site.expected && curVal != 0) continue;  // still patched, nothing to do
         // VMProtect restored the original value (or we couldn't read it). Re-patch it.
         DWORD oldProt = 0;
         if (!DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, PAGE_READWRITE, &oldProt)) continue;
@@ -7162,10 +7171,8 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
                         if ((site.addr & ~static_cast<uintptr_t>(0xFFF)) != pageStart) continue;
                         DWORD oldProt = 0;
                         if (!DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, PAGE_READWRITE, &oldProt)) continue;
-                        uint32_t curVal = 0;
-                        __try { curVal = *reinterpret_cast<const uint32_t*>(site.addr); }
-                        __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
-                        if (curVal == site.expected) continue;
+                        const uint32_t curVal = SafeReadU32(site.addr);
+                        if (curVal == site.expected && curVal != 0) continue;
                         *reinterpret_cast<uint32_t*>(site.addr) = site.expected;
                         DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, static_cast<DWORD>(oldProt), &oldProt);
                         ++repatched;
