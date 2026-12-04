@@ -5860,6 +5860,15 @@ static size_t ScanPagesForTraps(HMODULE mod, bool requireDecrypted, size_t maxPa
                 ReleaseSRWLockExclusive(&g_trapLock);
                 if (done) continue;
                 ScanPageForTraps(mod, rf, nrf, r.rva + static_cast<uint32_t>(off), page, pageLen, r.size - off);
+                // Patch CPUID/XGETBV constants on this decrypted page.
+                // VMProtect's VM interpreter returns CPUID results via "mov reg, imm32"
+                // constants. These pages are encrypted until decrypted; now they're
+                // decrypted, patch the constants immediately.
+                size_t pageCpuidPatched = 0;
+                ScanPageForCpuidConstants(pageAddr, pageCpuidPatched);
+                if (pageCpuidPatched > 0)
+                    Log("ScanPagesForTraps: %zu CPUID constant(s) patched on page %p\r\n",
+                        pageCpuidPatched, reinterpret_cast<void*>(pageAddr));
                 ++scanned;
             }
         }
@@ -6234,6 +6243,16 @@ static void InstallEntryTrap() noexcept {
 // it, so scan it immediately - a full-module walk would be too slow per write).
 static void ScanOnePage(uintptr_t pageAddr) noexcept {
     __try {
+        // Patch CPUID/XGETBV constants on this freshly decrypted page.
+        // VMProtect's VM interpreter lives in the game image and returns CPUID
+        // results via "mov reg, imm32" constants. These are encrypted until the
+        // page is decrypted; now that it's decrypted, patch them immediately.
+        size_t cpuidPatched = 0;
+        ScanPageForCpuidConstants(pageAddr, cpuidPatched);
+        if (cpuidPatched > 0)
+            Log("ScanOnePage: %zu CPUID constant(s) patched on page %p\r\n",
+                cpuidPatched, reinterpret_cast<void*>(pageAddr));
+
         HMODULE exe = GetModuleHandleW(nullptr);
         auto* base = reinterpret_cast<const uint8_t*>(exe);
         const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
