@@ -5149,50 +5149,76 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     // Compute the expected result for a given leaf/sub and return the patched value.
     // reg: 0=EAX, 1=EBX, 2=ECX, 3=EDX. Returns true if the value should be patched.
     auto computePatch = [](uint32_t leaf, uint32_t sub, int reg, uint32_t curVal, uint32_t& newVal) noexcept -> bool {
-        // Only modify the specific bits needed for each leaf/register.
-        // Other registers and bits are left untouched (preserves vendor strings, family/model, etc).
-        newVal = curVal;  // start from current value - never zero out
+        // Strict validity filter: only patch constants that look like real CPUID results.
+        // This avoids corrupting normal code where "mov eax, <leaf>" appears coincidentally.
+        newVal = curVal;
 
         if (leaf == 0) {
             // leaf 0: EAX = max leaf. EBX/ECX/EDX = vendor string - DO NOT PATCH
-            if (reg == 0 && curVal < 7) newVal = 7;
+            // Only patch EAX if it's a plausible max-leaf value (small number < 0x100)
+            if (reg == 0 && curVal < 7 && curVal < 0x100) newVal = 7;
         } else if (leaf == 1) {
             // leaf 1: ECX += FMA, MOVBE, XSAVE, OSXSAVE, AVX, F16C
-            // EAX (family/model) and EDX - DO NOT PATCH
-            if (reg == 2) newVal |= (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+            // Only patch ECX if it has at least one plausible feature bit already set
+            // (real CPUID leaf 1 ECX always has some bits set)
+            if (reg == 2) {
+                const uint32_t plausibleBits = (1u << 0) | (1u << 2) | (1u << 9) | (1u << 13) |
+                                              (1u << 15) | (1u << 19) | (1u << 20) | (1u << 23) |
+                                              (1u << 24) | (1u << 25) | (1u << 30);
+                if (curVal & plausibleBits) {
+                    newVal |= (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+                }
+            }
         } else if (leaf == 7 && sub == 0) {
             int m[4]; __cpuid(m, 0);
             if (static_cast<uint32_t>(m[0]) < 7) {
-                // Host doesn't support leaf 7 - zero all regs
-                if (reg == 0) newVal = 0;
-                else if (reg == 1) newVal = 0;
-                else if (reg == 2) newVal = 0;
-                else if (reg == 3) newVal = 0;
+                if (reg == 0 || reg == 1 || reg == 2 || reg == 3) newVal = 0;
             } else {
                 if (reg == 1) {
-                    newVal |= (1u << 3) | (1u << 8);   // BMI1 | BMI2
-                    if (g_spoofAvx2) newVal |= (1u << 5); // AVX2
-                    newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+                    // EBX must have BMI1 (0x8) + BMI2 (0x100) to be a real leaf 7 result
+                    if ((curVal & 0x8) && (curVal & 0x100)) {
+                        newVal |= (1u << 3) | (1u << 8);
+                        if (g_spoofAvx2) newVal |= (1u << 5);
+                        newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+                    }
                 } else if (reg == 2) {
-                    newVal &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
+                    // ECX: clear AVX-512 bits only if there are some plausible bits
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
+                    }
                 } else if (reg == 3) {
-                    newVal &= ~((1u << 2) | (1u << 3) | (1u << 8));
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 2) | (1u << 3) | (1u << 8));
+                    }
                 }
             }
         } else if (leaf == 0x80000001u) {
             // leaf 0x80000001: ECX += LZCNT
-            if (reg == 2) newVal |= (1u << 5);
+            // Only patch if ECX has some plausible extended feature bits
+            if (reg == 2 && curVal != 0 && curVal != 0xFFFFFFFF) {
+                newVal |= (1u << 5);
+            }
         } else if (leaf == 0x80000007u) {
             // leaf 0x80000007: EBX - clear AVX-512 bits
-            if (reg == 1) newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+            if (reg == 1 && (curVal & 0x8) && (curVal & 0x100)) {
+                newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+            }
         }
         return newVal != curVal;
     };
 
-    for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
+    // Only scan the main game executable's address range.
+    // VMProtect packs only the main exe; external DLLs (libxess, GFSDK, Steam64, etc.)
+    // are normal PE files where "mov eax, <leaf>" appears in ordinary code - patching
+    // them corrupts the game. Game exe + VM stub region are in the low address space
+    // (0x140000000 .. 0x160000000), while all DLLs load at 0x7FF9...+ .
+    const uintptr_t scanLowMin = 0x0000000140000000ull;  // game exe base (from PEB)
+    const uintptr_t scanHighMax = 0x0000000160000000ull; // game exe + VM stub upper bound
+
+    for (uintptr_t cursor = scanLowMin; cursor < scanHighMax; ) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
-            cursor += 0x100000000ull;
+            cursor += 0x10000000ull;
             continue;
         }
         if (mbi.State != MEM_COMMIT) {
