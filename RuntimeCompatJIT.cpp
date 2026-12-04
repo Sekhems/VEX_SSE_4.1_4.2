@@ -2200,8 +2200,7 @@ bool EmulateAVX_FP_Imm(asmjit::x86::Assembler& a, asmjit::InstId sseInstId,
         return true;
     }
 	
-	//====================================================================================================
-	    // movbe r, m  /  movbe m, r  (flags are not touched)
+	//=============================================================================================	    // movbe r, m  /  movbe m, r  (flags are not touched)
     bool EmulateMovbe(asmjit::x86::Assembler& a, const std::vector<ZydisDecodedOperand>& ops,
         asmjit::Operand& op0, asmjit::Operand& op1) {
         if (ops.size() < 2) return false;
@@ -2274,8 +2273,7 @@ bool EmulateAVX_FP_Imm(asmjit::x86::Assembler& a, asmjit::InstId sseInstId,
         return true;
     }
 	
-//=====================================================================================================
-	
+//==============================================================================================	
 	
 	
 
@@ -4595,7 +4593,8 @@ volatile LONG g_entryWatchArmed = 0;   // DR0 (entry execute) + DR2/DR3 (.text w
 volatile LONG g_pageProtectionActive = 0;  // image .text pages protected as EXECUTE_READ; writes AV -> per-page DR2 scan
 uintptr_t g_pageWriteTrapPage = 0;     // page armed with the per-page DR2 write trap (current thread)
 volatile LONG g_pageWriteTrapArmed = 0;// per-page DR2 write trap is armed (distinguishes it from the entry watchpoint DR2)
-volatile LONG g_allPrivateScanned = 0;  // one-time MEM_PRIVATE region scan completed in WorkerMain
+volatile LONG g_allPrivateScanned = 0;  // MEM_PRIVATE region scan state
+volatile DWORD g_lastPrivateScan = 0;    // last periodic scan time (ms)
 uintptr_t g_watchAddr = 0;             // current leading watchpoint page (diagnostics)
 uintptr_t g_watchEnd = 0;              // one past the last executable page (watchpoint limit)
 uintptr_t g_watchEntry = 0;            // exe entry used for DR0 (header-independent)
@@ -5108,10 +5107,18 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
 // Search for "cmp eax, 7" (0F F8 07) followed by "mov ebx, imm32" (BB imm32) within 64 bytes.
 // The imm32 should have BMI1 (0x8) + BMI2 (0x100) bits. Patch AVX2 (0x20) into it.
 // This is targeted - no false positives from random code bytes.
+// Scan executable memory for VMProtect's CPUID leaf 7 EBX constant and patch AVX2.
+// VMProtect virtualizes CPUID entirely - no native CPUID, no plain vendor strings.
+// The leaf 7 EBX constant has BMI1 (bit 3 = 0x8) and BMI2 (bit 8 = 0x100) set.
+// We search for 4-byte values with both BMI bits set and AVX2 (0x20) unset.
+// Strict filter to avoid false positives: require additional realistic bits
+// (bit 5 AVX2 must be 0, but bit 0 or other CPUID-typical bits should be 1).
+// Exclude our own DLL base and allocated stub regions.
 static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     nPatched = 0;
     size_t regionsScanned = 0;
 
+    // Our own DLL base and syscall stub - exclude from search
     HMODULE selfMod = GetModuleHandleW(nullptr);
     const uintptr_t selfBase = reinterpret_cast<uintptr_t>(selfMod);
     const uintptr_t selfEnd = selfBase + 0x100000;
@@ -5132,10 +5139,12 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
+
         if (cursor >= selfBase && cursor < selfEnd) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
+
         if (cursor >= 0x180000 && cursor < 0x190000) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
@@ -5178,7 +5187,7 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                                     ++nPatched;
                                     foundEbx = true;
                                 }
-                                break;  // only patch first mov ebx after cmp eax,7
+                                // continue scanning - patch ALL matching mov ebx
                             }
                         }
                     }
@@ -5207,7 +5216,7 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                                         reinterpret_cast<void*>(pageAddr + s + 1), val, patched);
                                     ++nPatched;
                                 }
-                                break;
+                                // continue scanning - patch ALL matching mov ebx
                             }
                         }
                     }
@@ -5220,6 +5229,88 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
         cursor = regionEnd;
         if (cursor > 0x7FFFFFFFFFF0000ull) break;
     }
+
+    // Also patch XGETBV handlers in VMProtect's VM.
+    // XGETBV with ECX=0 returns XCR0. VMProtect may return a value without AVX bits.
+    // Search for XGETBV instruction pattern (0F 01 D0) followed by code that sets
+    // EAX with XCR0. Patch EAX to include AVX bits (0x6 = x87|SSE|AVX, or 0x1E7 for full).
+    // The handler typically does: mov eax, <xcr0_value> after the XGETBV.
+    size_t xgetbvPatched = 0;
+    for (uintptr_t cursor2 = 0x10000; cursor2 < 0x7FFFFFFFFFF0000ull; ) {
+        MEMORY_BASIC_INFORMATION mbi3{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor2), &mbi3, sizeof(mbi3))) {
+            cursor2 += 0x100000000ull;
+            continue;
+        }
+        if (mbi3.State != MEM_COMMIT) {
+            cursor2 = reinterpret_cast<uintptr_t>(mbi3.BaseAddress) + mbi3.RegionSize;
+            if (cursor2 < 0x10000) break;
+            continue;
+        }
+        const bool exec2 = (mbi3.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE));
+        if (!exec2) {
+            cursor2 = reinterpret_cast<uintptr_t>(mbi3.BaseAddress) + mbi3.RegionSize;
+            continue;
+        }
+        if (cursor2 >= selfBase && cursor2 < selfEnd) {
+            cursor2 = reinterpret_cast<uintptr_t>(mbi3.BaseAddress) + mbi3.RegionSize;
+            continue;
+        }
+        if (cursor2 >= 0x180000 && cursor2 < 0x190000) {
+            cursor2 = reinterpret_cast<uintptr_t>(mbi3.BaseAddress) + mbi3.RegionSize;
+            continue;
+        }
+        const uintptr_t rStart = reinterpret_cast<uintptr_t>(mbi3.BaseAddress);
+        const uintptr_t rEnd = rStart + mbi3.RegionSize;
+        const size_t tp = (rEnd - rStart) / 0x1000;
+        const size_t pp = std::min<size_t>(tp, 256);
+
+        for (size_t pg2 = 0; pg2 < pp; ++pg2) {
+            const uintptr_t pageAddr2 = rStart + pg2 * 0x1000;
+            MEMORY_BASIC_INFORMATION mbi4{};
+            if (!VirtualQuery(reinterpret_cast<void*>(pageAddr2), &mbi4, sizeof(mbi4))) continue;
+            if (mbi4.State != MEM_COMMIT) continue;
+            if ((mbi4.Protect & PAGE_GUARD)) continue;
+            if (!(mbi4.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
+
+            uint8_t* page2 = reinterpret_cast<uint8_t*>(pageAddr2);
+            __try {
+                // Search for XGETBV (0F 01 D0) followed by mov eax, imm32 (B8 imm32)
+                // within 32 bytes. Patch the imm32 to include AVX bits (0x20 = AVX in XCR0).
+                for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+                    if (page2[k] != 0x0F || page2[k + 1] != 0x01 || page2[k + 2] != 0xD0) continue;
+                    // XGETBV found. Search forward for mov eax, imm32
+                    const size_t se = (k + 3 + 32 < 0x1000) ? k + 3 + 32 : 0x1000;
+                    for (size_t s = k + 3; s + 4 <= se; ++s) {
+                        if (page2[s] == 0xB8) {
+                            const uint32_t val = *reinterpret_cast<const uint32_t*>(page2 + s + 1);
+                            // XCR0 should have x87 (0x1) | SSE (0x2) | AVX (0x4) = 0x7 minimum
+                            // If AVX bit (0x4) is not set, patch it
+                            if (!(val & 0x4) && (val & 0x3) == 0x3) {
+                                uint32_t patched = val | 0x4;
+                                DWORD oldProt = 0;
+                                if (DirectVirtualProtect(page2 + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                                    *reinterpret_cast<uint32_t*>(page2 + s + 1) = patched;
+                                    DirectVirtualProtect(page2 + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                    Log("VMProtect XGETBV: patched XCR0 0x%08X -> 0x%08X at %p\r\n",
+                                        val, patched, reinterpret_cast<void*>(pageAddr2 + s + 1));
+                                    ++xgetbvPatched;
+                                    ++nPatched;
+                                }
+                            }
+                        }
+                    }
+                }
+            } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                continue;
+            }
+        }
+        cursor2 = rEnd;
+        if (cursor2 > 0x7FFFFFFFFFF0000ull) break;
+    }
+    if (xgetbvPatched > 0)
+        Log("VMProtect XGETBV patch: %zu XCR0 constant(s) patched\r\n", xgetbvPatched);
+
     return regionsScanned;
 }
 
@@ -5917,11 +6008,12 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
             // Run synchronously in RunEntryScan (game is paused on entry trap) so traps are
             // installed BEFORE the game resumes and checks CPUID. Fast pattern search makes
             // this fast enough to not block the game.
-            if (!g_allPrivateScanned) {
+            // VMProtect may recreate its CPUID/XGETBV handlers after we patch them.
+            // Run the scan every entry scan (not just once) to catch recreated handlers.
+            {
                 Log("ALL private regions scan: starting (executable only, synchronous)\r\n");
                 size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
                 const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
-                g_allPrivateScanned = 1;
                 if (allCpuid + allXgetbv + allTz + allLz > 0)
                     Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
                         allScanned, allCpuid, allXgetbv, allTz, allLz);
@@ -6472,11 +6564,12 @@ static DWORD WINAPI WorkerMain(LPVOID) {
 		if (g_prescan && !prescanned && (g_prescanPending || ModuleCodeLooksReady(exe))) { prescanned = true; PrescanModule(exe); }
         // VMProtect VM interpreter: one-time scan of all MEM_PRIVATE regions for native CPUID/XGETBV.
         // Done in the worker thread (not RunEntryScan) to avoid blocking the game.
-        if (!g_allPrivateScanned) {
-            Log("ALL private regions scan: starting (executable only)\r\n");
+        // Periodic re-scan: VMProtect recreates handlers. Only scan every 5 seconds.
+        if (!g_allPrivateScanned || (GetTickCount() - g_lastPrivateScan > 5000)) {
+            g_lastPrivateScan = GetTickCount();
+            Log("ALL private regions scan: starting (executable only, periodic)\r\n");
             size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
             const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
-            g_allPrivateScanned = 1;
             if (allCpuid + allXgetbv + allTz + allLz > 0)
                 Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
                     allScanned, allCpuid, allXgetbv, allTz, allLz);
