@@ -5395,7 +5395,6 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
         cursor = regionEnd;
         if (cursor > 0x7FFFFFFFFFF0000ull) break;
     }
-
     if (nPatched > 0)
         Log("VMProtect hypervisor scan: %zu CPUID/XGETBV constant(s) patched across %zu region(s)\r\n", nPatched, regionsScanned);
     else
@@ -5559,8 +5558,6 @@ static void DisarmVmStubWatchpoints() noexcept {
     }
     CloseHandle(snap);
 }
-
-
 // Byte-pattern detection at b[k] (same patterns as the original whole-module scan). `secLen` bounds the
 // lookahead reads, so a pattern straddling the end of the scanned page is still recognised when the rest
 // of the section is (or becomes) decrypted; bytes beyond it are never read.
@@ -6839,7 +6836,7 @@ static DWORD WINAPI WorkerMain(LPVOID) {
         }
         // VMProtect re-encrypts/restores patched CPUID constants after each VM entry.
         // Two-tier re-patch:
-        // 1. VerifyAndRepatchSites: fast O(n) check of tracked patched addresses (100ms).
+        // 1. VerifyAndRepatchSites: fast O(n) check of tracked patched addresses (50ms).
         // 2. ScanAndPatchVmProtectCpuid: full memory scan to catch newly-created handlers (500ms).
         if (g_cpuidPatchActive) {
             const DWORD now = GetTickCount();
