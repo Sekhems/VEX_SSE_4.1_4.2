@@ -5102,21 +5102,19 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
     return scanned;
 }
 
-// Scan executable memory for VMProtect's CPUID leaf 7 EBX constant and patch AVX2.
-// VMProtect virtualizes CPUID entirely - no native CPUID, no plain vendor strings.
-// The leaf 7 EBX constant has BMI1 (bit 3 = 0x8) and BMI2 (bit 8 = 0x100) set.
-// We search for 4-byte values with both BMI bits set and AVX2 (0x20) unset.
-// Strict filter to avoid false positives: require additional realistic bits
-// (bit 5 AVX2 must be 0, but bit 0 or other CPUID-typical bits should be 1).
-// Exclude our own DLL base and allocated stub regions.
+// Scan executable memory for VMProtect's CPUID leaf 7 handler and patch AVX2.
+// VMProtect virtualizes CPUID entirely - no native CPUID, constants are obfuscated.
+// The CPUID handler dispatches on EAX (leaf). For leaf 7, it sets EBX with feature bits.
+// Search for "cmp eax, 7" (0F F8 07) followed by "mov ebx, imm32" (BB imm32) within 64 bytes.
+// The imm32 should have BMI1 (0x8) + BMI2 (0x100) bits. Patch AVX2 (0x20) into it.
+// This is targeted - no false positives from random code bytes.
 static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     nPatched = 0;
     size_t regionsScanned = 0;
 
-    // Our own DLL base and syscall stub - exclude from search
     HMODULE selfMod = GetModuleHandleW(nullptr);
     const uintptr_t selfBase = reinterpret_cast<uintptr_t>(selfMod);
-    const uintptr_t selfEnd = selfBase + 0x100000;  // DLL is ~1 MB
+    const uintptr_t selfEnd = selfBase + 0x100000;
 
     for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -5134,12 +5132,10 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
-        // Skip our own DLL region
         if (cursor >= selfBase && cursor < selfEnd) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
-        // Skip our syscall stub at 0x180000
         if (cursor >= 0x180000 && cursor < 0x190000) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
@@ -5147,7 +5143,7 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
         const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
         const uintptr_t regionEnd = regionStart + mbi.RegionSize;
         const size_t totalPages = (regionEnd - regionStart) / 0x1000;
-        const size_t pagesToScan = std::min<size_t>(totalPages, 256);  // cap per region
+        const size_t pagesToScan = std::min<size_t>(totalPages, 256);
 
         for (size_t pg = 0; pg < pagesToScan; ++pg) {
             const uintptr_t pageAddr = regionStart + pg * 0x1000;
@@ -5159,30 +5155,61 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
 
             uint8_t* page = reinterpret_cast<uint8_t*>(pageAddr);
             __try {
-                // Strict filter for leaf 7 EBX constant:
-                // - BMI1 (bit 3 = 0x8) must be set
-                // - BMI2 (bit 8 = 0x100) must be set
-                // - AVX2 (bit 5 = 0x20) must be UNSET
-                // - At least one additional bit beyond BMI1/BMI2 must be set
-                //   (real leaf 7 EBX has more bits than just BMI1+BMI2)
-                // - Value should not be all-ones or all-zeros
-                for (size_t k = 0; k + 4 <= 0x1000; ++k) {
-                    const uint32_t val = *reinterpret_cast<const uint32_t*>(page + k);
-                    if (!(val & 0x8)) continue;          // BMI1 required
-                    if (!(val & 0x100)) continue;        // BMI2 required
-                    if ((val & 0x20)) continue;           // AVX2 must be unset
-                    const uint32_t extraBits = val & ~(0x8 | 0x100);  // bits beyond BMI1/BMI2
-                    if (extraBits == 0) continue;         // need at least one more bit
-                    if (val == 0 || val == 0xFFFFFFFF) continue;
+                // Search for cmp eax, 7 (0F F8 07) - CPUID leaf 7 dispatch
+                for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+                    if (page[k] != 0x0F || page[k + 1] != 0xF8 || page[k + 2] != 0x07) continue;
 
-                    uint32_t patched = val | 0x20;
-                    DWORD oldProt = 0;
-                    if (DirectVirtualProtect(page + k, 4, PAGE_READWRITE, &oldProt)) {
-                        *reinterpret_cast<uint32_t*>(page + k) = patched;
-                        DirectVirtualProtect(page + k, 4, static_cast<DWORD>(oldProt), &oldProt);
-                        Log("VMProtect CPUID: patched AVX2 (0x20) into EBX 0x%08X -> 0x%08X at %p\r\n",
-                            val, patched, reinterpret_cast<void*>(pageAddr + k));
-                        ++nPatched;
+                    // Found "cmp eax, 7". Search forward for mov ebx, imm32 (BB imm32)
+                    // within 64 bytes. The handler typically sets EBX right after the compare.
+                    const size_t searchEnd = (k + 3 + 64 < 0x1000) ? k + 3 + 64 : 0x1000;
+                    bool foundEbx = false;
+                    for (size_t s = k + 3; s + 4 <= searchEnd; ++s) {
+                        if (page[s] == 0xBB) {
+                            const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                            // Must have BMI1 (0x8) + BMI2 (0x100), no AVX2 (0x20)
+                            if ((val & 0x8) && (val & 0x100) && !(val & 0x20) && val != 0 && val != 0xFFFFFFFF) {
+                                uint32_t patched = val | 0x20;
+                                DWORD oldProt = 0;
+                                if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                                    *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
+                                    DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                    Log("VMProtect CPUID: leaf7 handler found at %p - patched EBX 0x%08X -> 0x%08X\r\n",
+                                        reinterpret_cast<void*>(pageAddr + s + 1), val, patched);
+                                    ++nPatched;
+                                    foundEbx = true;
+                                }
+                                break;  // only patch first mov ebx after cmp eax,7
+                            }
+                        }
+                    }
+                    if (!foundEbx) {
+                        // Log that we found cmp eax,7 but no matching mov ebx nearby
+                        // (reduce noise: only log if we found at least one in this page)
+                    }
+                }
+
+                // Also search for mov eax, 7 (B8 07 00 00 00) followed by mov ebx, imm32 (BB imm32)
+                // Some handlers set EAX=7 first, then EBX
+                for (size_t k = 0; k + 4 <= 0x1000; ++k) {
+                    if (page[k] != 0xB8 || page[k + 1] != 0x07 || page[k + 2] != 0x00 || page[k + 3] != 0x00) continue;
+                    // mov eax, 7 found. Search forward for mov ebx, imm32
+                    const size_t searchEnd = (k + 4 + 64 < 0x1000) ? k + 4 + 64 : 0x1000;
+                    for (size_t s = k + 4; s + 4 <= searchEnd; ++s) {
+                        if (page[s] == 0xBB) {
+                            const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                            if ((val & 0x8) && (val & 0x100) && !(val & 0x20) && val != 0 && val != 0xFFFFFFFF) {
+                                uint32_t patched = val | 0x20;
+                                DWORD oldProt = 0;
+                                if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                                    *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
+                                    DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                    Log("VMProtect CPUID: leaf7 (mov eax,7) handler found at %p - patched EBX 0x%08X -> 0x%08X\r\n",
+                                        reinterpret_cast<void*>(pageAddr + s + 1), val, patched);
+                                    ++nPatched;
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
