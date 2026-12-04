@@ -4592,6 +4592,30 @@ uintptr_t g_pageWriteTrapPage = 0;     // page armed with the per-page DR2 write
 volatile LONG g_pageWriteTrapArmed = 0;// per-page DR2 write trap is armed (distinguishes it from the entry watchpoint DR2)
 volatile LONG g_allPrivateScanned = 0;  // MEM_PRIVATE region scan state
 volatile DWORD g_lastPrivateScan = 0;    // last periodic scan time (ms)
+volatile DWORD g_lastCpuidPatchScan = 0;  // last CPUID patch re-scan time (ms)
+volatile LONG g_cpuidPatchActive = 0;     // CPUID patch periodic scan active
+volatile DWORD g_lastVerifyScan = 0;       // last fast verify-and-repatch time (ms)
+
+// Tracked patched sites: VMProtect re-encrypts/restores patched CPUID constants after VM entry.
+// We record each patched address + expected value and periodically verify them, re-patching
+// any that VMProtect has restored. This is much faster than a full memory scan.
+struct PatchSite {
+    uintptr_t addr;       // absolute address of the patched 4-byte constant
+    uint32_t  expected;   // the value we wrote
+    uint32_t  leaf;       // CPUID leaf (for diagnostics)
+    int       reg;        // 0=EAX, 1=EBX, 2=ECX, 3=EDX
+};
+static std::vector<PatchSite> g_patchedSites;
+static SRWLOCK g_patchSitesLock = SRWLOCK_INIT;
+
+// VM stub write watchpoints: after the entry scan, the game-image watchpoints are disarmed.
+// We re-arm DR2/DR3 as write watchpoints on the VM stub pages containing critical CPUID
+// constants (leaf 7 EBX = AVX2). When VMProtect decrypts the VM stub (writes decrypted code
+// to the page), the watchpoint fires and we re-scan+re-patch that page immediately — before
+// the VM executes and reads the (now restored) original constants.
+volatile LONG g_vmStubWatchArmed = 0;   // DR2/DR3 armed on VM stub pages
+uintptr_t g_vmStubWatchPages[2]{};      // the two VM stub pages being watched
+volatile DWORD g_vmStubWatchLastFire = 0; // last time a VM stub watchpoint fired (ms)
 uintptr_t g_watchAddr = 0;             // current leading watchpoint page (diagnostics)
 uintptr_t g_watchEnd = 0;              // one past the last executable page (watchpoint limit)
 uintptr_t g_watchEntry = 0;            // exe entry used for DR0 (header-independent)
@@ -4640,6 +4664,9 @@ static bool RestoreTrapAt(uintptr_t addr) noexcept;
 static bool RunEntryScan(uintptr_t triggerAddr) noexcept;
 static void AdvanceEntryWatchpoints() noexcept;
 static void DisarmEntryBreakpoint() noexcept;
+static void SelectVmStubWatchPages() noexcept;
+static void ArmVmStubWatchpoints() noexcept;
+static void DisarmVmStubWatchpoints() noexcept;
 
 static LONG HandleTrapBreakpoint(EXCEPTION_POINTERS* ep) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
@@ -5281,6 +5308,11 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                             if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
                                 *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
                                 DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                {
+                                    AcquireSRWLockExclusive(&g_patchSitesLock);
+                                    g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                                    ReleaseSRWLockExclusive(&g_patchSitesLock);
+                                }
                                 Log("VMProtect CPUID hypervisor: leaf=0x%08X reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
                                     leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
                                 ++nPatched;
@@ -5317,6 +5349,11 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                             if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
                                 *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
                                 DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                {
+                                    AcquireSRWLockExclusive(&g_patchSitesLock);
+                                    g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                                    ReleaseSRWLockExclusive(&g_patchSitesLock);
+                                }
                                 Log("VMProtect CPUID hypervisor: cmp eax,%d reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
                                     leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
                                 ++nPatched;
@@ -5338,6 +5375,11 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
                             if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
                                 *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
                                 DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                {
+                                    AcquireSRWLockExclusive(&g_patchSitesLock);
+                                    g_patchedSites.push_back({ pageAddr + s + 1, patched, 0xD0, 0 });
+                                    ReleaseSRWLockExclusive(&g_patchSitesLock);
+                                }
                                 Log("VMProtect XGETBV hypervisor: patched XCR0 0x%08X -> 0x%08X at %p\r\n",
                                     val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
                                 ++nPatched;
@@ -5360,6 +5402,153 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
         Log("VMProtect hypervisor scan: no CPUID/XGETBV constants patched (%zu region(s) scanned)\r\n", regionsScanned);
 
     return regionsScanned;
+}
+
+// Verify all tracked patched sites. VMProtect re-encrypts/restores the patched constants
+// when the VM re-enters. Read each tracked address; if the value differs from what we wrote,
+// re-patch it immediately. This is O(n) over patched sites (not a full memory scan), so it
+// runs at high frequency (every 100ms) to catch re-encryption before the game checks CPUID.
+static size_t VerifyAndRepatchSites() noexcept {
+    size_t repatched = 0;
+    // Snapshot the site list under lock, then check/re-patch without the lock
+    // (DirectVirtualProtect + write must not hold the lock during page protection calls).
+    std::vector<PatchSite> snapshot;
+    {
+        AcquireSRWLockShared(&g_patchSitesLock);
+        snapshot = g_patchedSites;
+        ReleaseSRWLockShared(&g_patchSitesLock);
+    }
+    for (const PatchSite& site : snapshot) {
+        uint32_t curVal = 0;
+        bool readOk = false;
+        __try {
+            curVal = *reinterpret_cast<const uint32_t*>(site.addr);
+            readOk = true;
+        } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+                     GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
+                     GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            // Read failed - VMProtect may have changed page protection during re-encryption.
+            // Still try to write the expected value; DirectVirtualProtect will fix the protection.
+        }
+        if (readOk && curVal == site.expected) continue;  // still patched, nothing to do
+        // VMProtect restored the original value (or we couldn't read it). Re-patch it.
+        DWORD oldProt = 0;
+        if (!DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, PAGE_READWRITE, &oldProt)) continue;
+        *reinterpret_cast<uint32_t*>(site.addr) = site.expected;
+        DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, static_cast<DWORD>(oldProt), &oldProt);
+        ++repatched;
+    }
+    return repatched;
+}
+
+// Select the two most critical VM stub pages to watch with DR2/DR3 write watchpoints.
+// Priority: leaf 7 EBX (AVX2 bit) pages, then leaf 1 ECX (AVX bit) pages.
+// These are the constants the game checks at launch. VMProtect re-encrypts them on every
+// VM entry/exit cycle; a write watchpoint catches the decryption moment.
+static void SelectVmStubWatchPages() noexcept {
+    g_vmStubWatchPages[0] = 0;
+    g_vmStubWatchPages[1] = 0;
+    std::vector<PatchSite> snapshot;
+    {
+        AcquireSRWLockShared(&g_patchSitesLock);
+        snapshot = g_patchedSites;
+        ReleaseSRWLockShared(&g_patchSitesLock);
+    }
+    // Collect unique pages with leaf 7 EBX (reg==1, leaf==7) patches
+    std::vector<uintptr_t> ebx7Pages;
+    std::vector<uintptr_t> otherPages;
+    for (const PatchSite& site : snapshot) {
+        const uintptr_t page = site.addr & ~static_cast<uintptr_t>(0xFFF);
+        if (site.leaf == 7 && site.reg == 1) {
+            if (std::find(ebx7Pages.begin(), ebx7Pages.end(), page) == ebx7Pages.end())
+                ebx7Pages.push_back(page);
+        } else {
+            if (std::find(otherPages.begin(), otherPages.end(), page) == otherPages.end())
+                otherPages.push_back(page);
+        }
+    }
+    if (ebx7Pages.size() >= 1) g_vmStubWatchPages[0] = ebx7Pages[0];
+    if (ebx7Pages.size() >= 2) g_vmStubWatchPages[1] = ebx7Pages[1];
+    else if (otherPages.size() >= 1) g_vmStubWatchPages[1] = otherPages[0];
+    if (g_vmStubWatchPages[0] || g_vmStubWatchPages[1])
+        Log("VM stub watch: selected pages %p and %p for DR2/DR3 write watchpoints\r\n",
+            reinterpret_cast<void*>(g_vmStubWatchPages[0]),
+            reinterpret_cast<void*>(g_vmStubWatchPages[1]));
+}
+
+// Arm DR2/DR3 as write watchpoints on the selected VM stub pages, on every thread.
+// DR0 (entry execute) is NOT armed here — the entry has already executed.
+// Called after the entry scan, replacing the game-image watchpoints.
+static void ArmVmStubWatchpoints() noexcept {
+    if (!g_vmStubWatchPages[0] && !g_vmStubWatchPages[1]) return;
+    uint32_t dr7 = 0;  // no DR0
+    if (g_vmStubWatchPages[0]) dr7 |= 0x60010u;  // DR2: L2 + RW2=11 (memory write)
+    if (g_vmStubWatchPages[1]) dr7 |= 0x180040u; // DR3: L3 + RW3=11 (memory write)
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_ALL;
+            DWORD prevSuspend = 0;
+            if (!GetThreadContext(th, &c)) {
+                prevSuspend = SuspendThread(th);
+                if (prevSuspend == static_cast<DWORD>(-1)) { CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { ResumeThread(th); CloseHandle(th); continue; }
+            }
+            c.Dr0 = 0;
+            c.Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]);
+            c.Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]);
+            c.Dr7 = dr7;
+            if (prevSuspend != 0) ResumeThread(th);
+            SetThreadContext(th, &c);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    InterlockedExchange(&g_vmStubWatchArmed, 1);
+    Log("VM stub watchpoints armed (DR2=%p DR3=%p)\r\n",
+        reinterpret_cast<void*>(g_vmStubWatchPages[0]),
+        reinterpret_cast<void*>(g_vmStubWatchPages[1]));
+}
+
+// Disarm VM stub watchpoints on all threads.
+static void DisarmVmStubWatchpoints() noexcept {
+    if (!InterlockedCompareExchange(&g_vmStubWatchArmed, 0, 1)) return;
+    uint32_t dr7Clear = ~(0x60010u | 0x180040u);  // clear DR2/DR3 bits
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_ALL;
+            DWORD prevSuspend = 0;
+            if (!GetThreadContext(th, &c)) {
+                prevSuspend = SuspendThread(th);
+                if (prevSuspend == static_cast<DWORD>(-1)) { CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { ResumeThread(th); CloseHandle(th); continue; }
+            }
+            c.Dr2 = 0;
+            c.Dr3 = 0;
+            c.Dr7 &= dr7Clear;
+            if (prevSuspend != 0) ResumeThread(th);
+            SetThreadContext(th, &c);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
 }
 
 
@@ -6076,6 +6265,15 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
             // patch the leaf 7 EBX constant to set the AVX2 bit (0x20).
             size_t cpuidPatched = 0;
             ScanAndPatchVmProtectCpuid(cpuidPatched);
+            InterlockedExchange(&g_cpuidPatchActive, 1);
+            g_lastCpuidPatchScan = GetTickCount();
+            // Immediate verify: VMProtect may have already re-encrypted some constants
+            // between the patch and this point. Re-patch any that were restored.
+            if (cpuidPatched > 0) {
+                const size_t vp0 = VerifyAndRepatchSites();
+                if (vp0 > 0)
+                    Log("VMProtect CPUID patch: %zu patched, %zu immediately re-patched\r\n", cpuidPatched, vp0);
+            }
             if (cpuidPatched > 0)
                 Log("VMProtect CPUID patch: %zu AVX2 constant(s) patched\r\n", cpuidPatched);
             else
@@ -6092,6 +6290,11 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         // executable one at a time, and the worker scans executable MEM_IMAGE pages as they decrypt.
         // (We cannot hook VirtualProtect/NtProtectVirtualMemory - the packer detours both exports.)
         DisarmEntryBreakpoint();
+        // After entry scan: arm VM stub write watchpoints (DR2/DR3) on the critical CPUID
+        // constant pages. VMProtect re-encrypts these on every VM cycle; the write watchpoint
+        // catches the decryption and we re-patch immediately in the VEH handler.
+        SelectVmStubWatchPages();
+        ArmVmStubWatchpoints();
     }
     InterlockedExchange(&g_entryScanBusy, 0);
     return true;
@@ -6625,6 +6828,27 @@ static DWORD WINAPI WorkerMain(LPVOID) {
             else
                 Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
         }
+        // VMProtect re-encrypts/restores patched CPUID constants after each VM entry.
+        // Two-tier re-patch:
+        // 1. VerifyAndRepatchSites: fast O(n) check of tracked patched addresses (100ms).
+        // 2. ScanAndPatchVmProtectCpuid: full memory scan to catch newly-created handlers (500ms).
+        if (g_cpuidPatchActive) {
+            const DWORD now = GetTickCount();
+            if (g_lastVerifyScan == 0) g_lastVerifyScan = now;
+            if (now - g_lastVerifyScan > 50) {
+                g_lastVerifyScan = now;
+                const size_t vp = VerifyAndRepatchSites();
+                if (vp > 0)
+                    Log("CPUID patch verify: %zu site(s) re-patched (VMProtect restored original)\r\n", vp);
+            }
+            if (now - g_lastCpuidPatchScan > 500) {
+                g_lastCpuidPatchScan = now;
+                size_t rePatched = 0;
+                const size_t reRegions = ScanAndPatchVmProtectCpuid(rePatched);
+                if (rePatched > 0)
+                    Log("CPUID patch re-scan: %zu constant(s) re-patched across %zu region(s)\r\n", rePatched, reRegions);
+            }
+        }
         if (g_scanModules) { DrainModuleQueue(); DrainPackedModules(); }
         if (elapsed - lastSlowDump >= 10000) { lastSlowDump = elapsed; DumpSlowSites(); }
         if (elapsed - lastBoost >= 1000) { lastBoost = elapsed; BoostAudioThreads(); }
@@ -6912,6 +7136,60 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_SINGLE_STEP) {
+        // VM stub write watchpoint: DR2/DR3 armed on VMProtect VM stub pages containing critical
+        // CPUID constants (leaf 7 EBX = AVX2). VMProtect re-encrypts these pages on every VM cycle;
+        // when it decrypts (writes decrypted code), this fires. Re-patch the constants on the
+        // triggered page immediately, then re-arm the watchpoint on this thread.
+        if (g_vmStubWatchArmed && ep->ContextRecord) {
+            const uintptr_t dr2 = static_cast<uintptr_t>(ep->ContextRecord->Dr2);
+            const uintptr_t dr3 = static_cast<uintptr_t>(ep->ContextRecord->Dr3);
+            const uint32_t dr7 = static_cast<uint32_t>(ep->ContextRecord->Dr7);
+            uintptr_t firedPage = 0;
+            bool dr2Fired = (dr7 & 0x60010u) != 0;
+            bool dr3Fired = (dr7 & 0x180040u) != 0;
+            if (dr2Fired) firedPage = dr2;
+            else if (dr3Fired) firedPage = dr3;
+            if (firedPage) {
+                // Clear the firing bits on this thread
+                if (dr2Fired) { ep->ContextRecord->Dr2 = 0; ep->ContextRecord->Dr7 &= ~0x60010u; }
+                if (dr3Fired) { ep->ContextRecord->Dr3 = 0; ep->ContextRecord->Dr7 &= ~0x180040u; }
+                // Re-patch all tracked sites on this page
+                const uintptr_t pageStart = firedPage & ~static_cast<uintptr_t>(0xFFF);
+                size_t repatched = 0;
+                {
+                    AcquireSRWLockShared(&g_patchSitesLock);
+                    for (const PatchSite& site : g_patchedSites) {
+                        if ((site.addr & ~static_cast<uintptr_t>(0xFFF)) != pageStart) continue;
+                        DWORD oldProt = 0;
+                        if (!DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, PAGE_READWRITE, &oldProt)) continue;
+                        uint32_t curVal = 0;
+                        __try { curVal = *reinterpret_cast<const uint32_t*>(site.addr); }
+                        __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+                        if (curVal == site.expected) continue;
+                        *reinterpret_cast<uint32_t*>(site.addr) = site.expected;
+                        DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, static_cast<DWORD>(oldProt), &oldProt);
+                        ++repatched;
+                    }
+                    ReleaseSRWLockShared(&g_patchSitesLock);
+                }
+                if (repatched > 0) {
+                    const DWORD now = GetTickCount();
+                    if (now - g_vmStubWatchLastFire > 1000) {
+                        g_vmStubWatchLastFire = now;
+                        Log("VM stub watchpoint: %zu constant(s) re-patched on page %p\r\n",
+                            repatched, reinterpret_cast<void*>(pageStart));
+                    }
+                }
+                // Re-arm DR2/DR3 on this thread (the other page may still need watching)
+                uint32_t dr7Re = 0;
+                if (g_vmStubWatchPages[0]) dr7Re |= 0x60010u;
+                if (g_vmStubWatchPages[1]) dr7Re |= 0x180040u;
+                ep->ContextRecord->Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]);
+                ep->ContextRecord->Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]);
+                ep->ContextRecord->Dr7 = (ep->ContextRecord->Dr7 & ~(0x60010u | 0x180040u)) | dr7Re;
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Per-page DR2 write trap (page-protection mode): the packer just wrote a decrypted .text
         // page. Scan it, restore EXECUTE_READWRITE, and clear the trap. This is distinguished from
         // the entry watchpoint DR2 by g_pageWriteTrapArmed.
