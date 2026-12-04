@@ -4668,6 +4668,7 @@ static void SelectVmStubWatchPages() noexcept;
 static void ArmVmStubWatchpoints() noexcept;
 static void DisarmVmStubWatchpoints() noexcept;
 static uintptr_t ResolveRegionAround(uintptr_t addr) noexcept;
+static size_t ProtectImageTextPages() noexcept;
 
 static LONG HandleTrapBreakpoint(EXCEPTION_POINTERS* ep) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
@@ -6471,6 +6472,19 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         // executable one at a time, and the worker scans executable MEM_IMAGE pages as they decrypt.
         // (We cannot hook VirtualProtect/NtProtectVirtualMemory - the packer detours both exports.)
         DisarmEntryBreakpoint();
+        // Activate page-protection mode: set game image .text pages to PAGE_EXECUTE_READ.
+        // VMProtect's decryption stub writes decrypted code into these pages; each write
+        // triggers EXCEPTION_ACCESS_VIOLATION. The VEH handler then restores RW, arms a
+        // per-page DR2 write trap, and after the write completes calls ScanOnePage which
+        // patches CPUID/XGETBV constants on the freshly decrypted page. Without this,
+        // ScanOnePage is never called and CPUID constants in the game image are never patched.
+        {
+            const size_t protectedPages = ProtectImageTextPages();
+            if (protectedPages > 0) {
+                InterlockedExchange(&g_pageProtectionActive, 1);
+                Log("page protection: %zu image .text page(s) set to EXECUTE_READ\r\n", protectedPages);
+            }
+        }
         // After entry scan: arm VM stub write watchpoints (DR2/DR3) on the critical CPUID
         // constant pages. VMProtect re-encrypts these on every VM cycle; the write watchpoint
         // catches the decryption and we re-patch immediately in the VEH handler.
