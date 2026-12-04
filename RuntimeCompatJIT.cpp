@@ -5449,37 +5449,192 @@ static size_t VerifyAndRepatchSites() noexcept {
     return repatched;
 }
 
-// Select the two most critical VM stub pages to watch with DR2/DR3 write watchpoints.
-// Priority: leaf 7 EBX (AVX2 bit) pages, then leaf 1 ECX (AVX bit) pages.
-// These are the constants the game checks at launch. VMProtect re-encrypts them on every
-// VM entry/exit cycle; a write watchpoint catches the decryption moment.
+// Scan a single page for CPUID/XGETBV constants and patch them.
+// Same patterns as ScanAndPatchVmProtectCpuid but for one page at a time.
+// Used by the VM stub watchpoint VEH handler when the VM stub decrypts.
+static size_t ScanPageForCpuidConstants(uintptr_t pageAddr, size_t& nPatched) noexcept {
+    nPatched = 0;
+    uint8_t* page = reinterpret_cast<uint8_t*>(pageAddr);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+
+    auto computePatchLocal = [](uint32_t leaf, uint32_t sub, int reg, uint32_t curVal, uint32_t& newVal) noexcept -> bool {
+        newVal = curVal;
+        if (leaf == 0) {
+            if (reg == 0 && curVal < 7 && curVal < 0x100) newVal = 7;
+        } else if (leaf == 1) {
+            if (reg == 2) {
+                const uint32_t plausibleBits = (1u << 0) | (1u << 2) | (1u << 9) | (1u << 13) |
+                                              (1u << 15) | (1u << 19) | (1u << 20) | (1u << 23) |
+                                              (1u << 24) | (1u << 25) | (1u << 30);
+                if (curVal & plausibleBits) {
+                    newVal |= (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+                }
+            }
+        } else if (leaf == 7 && sub == 0) {
+            int m[4]; __cpuid(m, 0);
+            if (static_cast<uint32_t>(m[0]) < 7) {
+                if (reg == 0 || reg == 1 || reg == 2 || reg == 3) newVal = 0;
+            } else {
+                if (reg == 1) {
+                    bool plausible = (curVal != 0 && curVal != 0xFFFFFFFF &&
+                                      (curVal & 0xFFF) != 0xABAB && (curVal & 0xFFF00000) != 0xABAB0000);
+                    if (plausible) {
+                        newVal |= (1u << 3) | (1u << 8);
+                        if (g_spoofAvx2) newVal |= (1u << 5);
+                        newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+                    }
+                } else if (reg == 2) {
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
+                    }
+                } else if (reg == 3) {
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 2) | (1u << 3) | (1u << 8));
+                    }
+                }
+            }
+        } else if (leaf == 0x80000001u) {
+            if (reg == 2 && curVal != 0 && curVal != 0xFFFFFFFF) {
+                newVal |= (1u << 5);
+            }
+        } else if (leaf == 0x80000007u) {
+            if (reg == 1 && (curVal & 0x8) && (curVal & 0x100)) {
+                newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+            }
+        }
+        return newVal != curVal;
+    };
+
+    __try {
+        // === CPUID leaf handler scan: "mov eax, <leaf>" (B8 imm32) ===
+        for (size_t k = 0; k + 5 <= 0x1000; ++k) {
+            if (page[k] != 0xB8) continue;
+            const uint32_t leaf = *reinterpret_cast<const uint32_t*>(page + k + 1);
+            if (leaf != 0 && leaf != 1 && leaf != 7 &&
+                leaf != 0x80000001u && leaf != 0x80000007u && leaf != 0xD) continue;
+
+            const uint32_t sub = (leaf == 7) ? 0 : 0;
+            const size_t searchEnd = (k + 5 + 64 < 0x1000) ? k + 5 + 64 : 0x1000;
+            for (size_t s = k + 5; s + 5 <= searchEnd; ++s) {
+                uint8_t mop = page[s];
+                int reg = -1;
+                if (mop == 0xBB) reg = 1;
+                else if (mop == 0xB9) reg = 2;
+                else if (mop == 0xBA) reg = 3;
+                else if (mop == 0xB8) reg = 0;
+                if (reg < 0) continue;
+
+                uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                uint32_t newVal = 0;
+                if (computePatchLocal(leaf, sub, reg, curVal, newVal)) {
+                    DWORD oldProt = 0;
+                    if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                        *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
+                        DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                        {
+                            AcquireSRWLockExclusive(&g_patchSitesLock);
+                            g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                            ReleaseSRWLockExclusive(&g_patchSitesLock);
+                        }
+                        Log("VM stub page scan: leaf=0x%08X reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
+                            leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
+                        ++nPatched;
+                    }
+                }
+            }
+        }
+
+        // === "cmp eax, <leaf>" dispatch pattern (0F F8 imm) ===
+        for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+            if (page[k] != 0x0F || page[k + 1] != 0xF8) continue;
+            const uint8_t leafByte = page[k + 2];
+            uint32_t leaf = 0;
+            if (leafByte == 0x00) leaf = 0;
+            else if (leafByte == 0x01) leaf = 1;
+            else if (leafByte == 0x07) leaf = 7;
+            else continue;
+
+            const uint32_t sub = 0;
+            const size_t searchEnd = (k + 3 + 64 < 0x1000) ? k + 3 + 64 : 0x1000;
+            for (size_t s = k + 3; s + 5 <= searchEnd; ++s) {
+                uint8_t mop = page[s];
+                int reg = -1;
+                if (mop == 0xBB) reg = 1;
+                else if (mop == 0xB9) reg = 2;
+                else if (mop == 0xBA) reg = 3;
+                else if (mop == 0xB8) reg = 0;
+                if (reg < 0) continue;
+
+                uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                uint32_t newVal = 0;
+                if (computePatchLocal(leaf, sub, reg, curVal, newVal)) {
+                    DWORD oldProt = 0;
+                    if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                        *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
+                        DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                        {
+                            AcquireSRWLockExclusive(&g_patchSitesLock);
+                            g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                            ReleaseSRWLockExclusive(&g_patchSitesLock);
+                        }
+                        Log("VM stub page scan: cmp eax,%d reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
+                            leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
+                        ++nPatched;
+                    }
+                }
+            }
+        }
+
+        // === XGETBV handler scan (0F 01 D0 + B8 imm32) ===
+        for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+            if (page[k] != 0x0F || page[k + 1] != 0x01 || page[k + 2] != 0xD0) continue;
+            const size_t se = (k + 3 + 32 < 0x1000) ? k + 3 + 32 : 0x1000;
+            for (size_t s = k + 3; s + 5 <= se; ++s) {
+                if (page[s] != 0xB8) continue;
+                const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                if (!(val & 0x4) && (val & 0x3) == 0x3) {
+                    const uint32_t patched = val | 0x4;
+                    DWORD oldProt = 0;
+                    if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                        *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
+                        DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                        {
+                            AcquireSRWLockExclusive(&g_patchSitesLock);
+                            g_patchedSites.push_back({ pageAddr + s + 1, patched, 0xD0, 0 });
+                            ReleaseSRWLockExclusive(&g_patchSitesLock);
+                        }
+                        Log("VM stub page scan: XGETBV patched XCR0 0x%08X -> 0x%08X at %p\r\n",
+                            val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
+                        ++nPatched;
+                    }
+                }
+            }
+        }
+    } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return 0;
+    }
+    return 1;
+}
+
+// Select the VM stub (entry) region pages to watch with DR2/DR3 write watchpoints.
+// VMProtect's VM stub lives in a MEM_PRIVATE region at the exe entry point (e.g. 0x15DE26000).
+// It is encrypted when we scan it at entry time — the "mov reg, imm32" CPUID constants are
+// not visible. VMProtect decrypts the stub lazily via writes; a write watchpoint on the
+// stub region catches each decryption, and we scan+patch the page immediately.
+// We watch the first two pages of the entry region.
 static void SelectVmStubWatchPages() noexcept {
     g_vmStubWatchPages[0] = 0;
     g_vmStubWatchPages[1] = 0;
-    std::vector<PatchSite> snapshot;
-    {
-        AcquireSRWLockShared(&g_patchSitesLock);
-        snapshot = g_patchedSites;
-        ReleaseSRWLockShared(&g_patchSitesLock);
-    }
-    // Collect unique pages with leaf 7 EBX (reg==1, leaf==7) patches
-    std::vector<uintptr_t> ebx7Pages;
-    std::vector<uintptr_t> otherPages;
-    for (const PatchSite& site : snapshot) {
-        const uintptr_t page = site.addr & ~static_cast<uintptr_t>(0xFFF);
-        if (site.leaf == 7 && site.reg == 1) {
-            if (std::find(ebx7Pages.begin(), ebx7Pages.end(), page) == ebx7Pages.end())
-                ebx7Pages.push_back(page);
-        } else {
-            if (std::find(otherPages.begin(), otherPages.end(), page) == otherPages.end())
-                otherPages.push_back(page);
-        }
-    }
-    if (ebx7Pages.size() >= 1) g_vmStubWatchPages[0] = ebx7Pages[0];
-    if (ebx7Pages.size() >= 2) g_vmStubWatchPages[1] = ebx7Pages[1];
-    else if (otherPages.size() >= 1) g_vmStubWatchPages[1] = otherPages[0];
+    if (!g_watchEntry) return;
+    const uintptr_t entryPage = g_watchEntry & ~static_cast<uintptr_t>(0xFFF);
+    const uintptr_t regionEnd = ResolveRegionAround(entryPage);
+    g_vmStubWatchPages[0] = entryPage;
+    if (entryPage + 0x1000 < regionEnd)
+        g_vmStubWatchPages[1] = entryPage + 0x1000;
     if (g_vmStubWatchPages[0] || g_vmStubWatchPages[1])
-        Log("VM stub watch: selected pages %p and %p for DR2/DR3 write watchpoints\r\n",
+        Log("VM stub watch: selected entry region pages %p and %p for DR2/DR3 write watchpoints\r\n",
             reinterpret_cast<void*>(g_vmStubWatchPages[0]),
             reinterpret_cast<void*>(g_vmStubWatchPages[1]));
 }
@@ -7159,8 +7314,15 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
                 // Clear the firing bits on this thread
                 if (dr2Fired) { ep->ContextRecord->Dr2 = 0; ep->ContextRecord->Dr7 &= ~0x60010u; }
                 if (dr3Fired) { ep->ContextRecord->Dr3 = 0; ep->ContextRecord->Dr7 &= ~0x180040u; }
-                // Re-patch all tracked sites on this page
                 const uintptr_t pageStart = firedPage & ~static_cast<uintptr_t>(0xFFF);
+                size_t totalPatched = 0;
+                // VM stub page was just decrypted: scan it for CPUID/XGETBV constants.
+                // The stub was encrypted during the entry scan, so no tracked sites exist
+                // on these pages — we must scan the freshly decrypted code.
+                size_t pagePatched = 0;
+                ScanPageForCpuidConstants(pageStart, pagePatched);
+                totalPatched += pagePatched;
+                // Also re-patch any tracked sites on this page (in case of re-encryption)
                 size_t repatched = 0;
                 {
                     AcquireSRWLockShared(&g_patchSitesLock);
@@ -7176,12 +7338,13 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
                     }
                     ReleaseSRWLockShared(&g_patchSitesLock);
                 }
-                if (repatched > 0) {
+                totalPatched += repatched;
+                if (totalPatched > 0) {
                     const DWORD now = GetTickCount();
                     if (now - g_vmStubWatchLastFire > 1000) {
                         g_vmStubWatchLastFire = now;
-                        Log("VM stub watchpoint: %zu constant(s) re-patched on page %p\r\n",
-                            repatched, reinterpret_cast<void*>(pageStart));
+                        Log("VM stub watchpoint: %zu new + %zu re-patched = %zu on page %p\r\n",
+                            pagePatched, repatched, totalPatched, reinterpret_cast<void*>(pageStart));
                     }
                 }
                 // Re-arm DR2/DR3 on this thread (the other page may still need watching)
