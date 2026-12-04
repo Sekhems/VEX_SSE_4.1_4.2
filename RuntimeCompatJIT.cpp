@@ -4667,6 +4667,7 @@ static void DisarmEntryBreakpoint() noexcept;
 static void SelectVmStubWatchPages() noexcept;
 static void ArmVmStubWatchpoints() noexcept;
 static void DisarmVmStubWatchpoints() noexcept;
+static uintptr_t ResolveRegionAround(uintptr_t addr) noexcept;
 
 static LONG HandleTrapBreakpoint(EXCEPTION_POINTERS* ep) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
