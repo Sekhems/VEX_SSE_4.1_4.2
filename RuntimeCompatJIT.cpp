@@ -298,9 +298,7 @@ static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtec
     HANDLE hProc = GetCurrentProcess();
     MEMORY_BASIC_INFORMATION mbi{};
     SIZE_T vqStatus = VirtualQuery(lpAddr, &mbi, sizeof(mbi));
-    Log("DirectVirtualProtect: addr=%p size=%zu prot=0x%lX hProc=%p stub=%p vqStatus=%lu mbiType=%lu mbiProt=0x%lX\r\n",
-        lpAddr, dwSize, static_cast<unsigned long>(flNewProtect), hProc, g_vpStub,
-        static_cast<unsigned long>(static_cast<DWORD>(vqStatus)), static_cast<unsigned long>(mbi.Type), static_cast<unsigned long>(mbi.Protect));
+    // Log suppressed for hot path - only log on failure
     PVOID base = lpAddr;
     ULONG len = static_cast<ULONG>(dwSize);
     ULONG newProt = flNewProtect;
@@ -315,8 +313,7 @@ static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtec
     if (fnVP) {
         DWORD oldProt32 = 0;
         BOOL result = fnVP(lpAddr, dwSize, flNewProtect, &oldProt32);
-        Log("DirectVirtualProtect: kernel32!VirtualProtect result=%d oldProt=0x%lX\r\n",
-            result, static_cast<unsigned long>(oldProt32));
+        if (!result) Log("DirectVirtualProtect: kernel32!VirtualProtect FAILED for %p\r\n", lpAddr);
         if (result) {
             if (lpflOldProtect) *lpflOldProtect = oldProt32;
             return TRUE;
@@ -5124,26 +5121,43 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     // Compute the expected result for a given leaf/sub and return the patched value.
     // reg: 0=EAX, 1=EBX, 2=ECX, 3=EDX. Returns true if the value should be patched.
     auto computePatch = [](uint32_t leaf, uint32_t sub, int reg, uint32_t curVal, uint32_t& newVal) noexcept -> bool {
-        uint32_t eax = curVal, ebx = 0, ecx = 0, edx = 0;
+        // Only modify the specific bits needed for each leaf/register.
+        // Other registers and bits are left untouched (preserves vendor strings, family/model, etc).
+        newVal = curVal;  // start from current value - never zero out
+
         if (leaf == 0) {
-            eax = (curVal < 7) ? 7 : curVal;
+            // leaf 0: EAX = max leaf. EBX/ECX/EDX = vendor string - DO NOT PATCH
+            if (reg == 0 && curVal < 7) newVal = 7;
         } else if (leaf == 1) {
-            ecx = curVal | (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+            // leaf 1: ECX += FMA, MOVBE, XSAVE, OSXSAVE, AVX, F16C
+            // EAX (family/model) and EDX - DO NOT PATCH
+            if (reg == 2) newVal |= (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
         } else if (leaf == 7 && sub == 0) {
             int m[4]; __cpuid(m, 0);
-            if (static_cast<uint32_t>(m[0]) < 7) { eax = ebx = ecx = edx = 0; }
-            ebx = curVal | (1u << 3) | (1u << 8);
-            if (g_spoofAvx2) ebx |= (1u << 5);
-            ebx &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
-            ecx &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
-            edx &= ~((1u << 2) | (1u << 3) | (1u << 8));
+            if (static_cast<uint32_t>(m[0]) < 7) {
+                // Host doesn't support leaf 7 - zero all regs
+                if (reg == 0) newVal = 0;
+                else if (reg == 1) newVal = 0;
+                else if (reg == 2) newVal = 0;
+                else if (reg == 3) newVal = 0;
+            } else {
+                if (reg == 1) {
+                    newVal |= (1u << 3) | (1u << 8);   // BMI1 | BMI2
+                    if (g_spoofAvx2) newVal |= (1u << 5); // AVX2
+                    newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+                } else if (reg == 2) {
+                    newVal &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
+                } else if (reg == 3) {
+                    newVal &= ~((1u << 2) | (1u << 3) | (1u << 8));
+                }
+            }
         } else if (leaf == 0x80000001u) {
-            ecx = curVal | (1u << 5);
+            // leaf 0x80000001: ECX += LZCNT
+            if (reg == 2) newVal |= (1u << 5);
         } else if (leaf == 0x80000007u) {
-            ebx &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+            // leaf 0x80000007: EBX - clear AVX-512 bits
+            if (reg == 1) newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
         }
-        uint32_t* vals[4] = { &eax, &ebx, &ecx, &edx };
-        newVal = *vals[reg];
         return newVal != curVal;
     };
 
