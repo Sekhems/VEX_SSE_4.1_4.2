@@ -5101,12 +5101,6 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
     return scanned;
 }
 
-// Scan executable memory for VMProtect's CPUID leaf 7 handler and patch AVX2.
-// VMProtect virtualizes CPUID entirely - no native CPUID, constants are obfuscated.
-// The CPUID handler dispatches on EAX (leaf). For leaf 7, it sets EBX with feature bits.
-// Search for "cmp eax, 7" (0F F8 07) followed by "mov ebx, imm32" (BB imm32) within 64 bytes.
-// The imm32 should have BMI1 (0x8) + BMI2 (0x100) bits. Patch AVX2 (0x20) into it.
-// This is targeted - no false positives from random code bytes.
 // Scan executable memory for VMProtect's CPUID leaf 7 EBX constant and patch AVX2.
 // VMProtect virtualizes CPUID entirely - no native CPUID, no plain vendor strings.
 // The leaf 7 EBX constant has BMI1 (bit 3 = 0x8) and BMI2 (bit 8 = 0x100) set.
@@ -5114,50 +5108,14 @@ static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, siz
 // Strict filter to avoid false positives: require additional realistic bits
 // (bit 5 AVX2 must be 0, but bit 0 or other CPUID-typical bits should be 1).
 // Exclude our own DLL base and allocated stub regions.
-// Comprehensive VMProtect VM CPUID/XGETBV hypervisor layer.
-// VMProtect virtualizes CPUID: it loads hardcoded constants via "mov eax, <leaf>; mov reg, imm32".
-// We scan for ALL leaf handlers (0, 1, 7, 0x80000001, 0x80000007, 0xD) and patch every
-// constant-loading instruction to return consistent spoofed values matching SpoofCpuid().
-// Also patches XGETBV handlers to return XCR0 with AVX bits set.
 static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
     nPatched = 0;
     size_t regionsScanned = 0;
 
+    // Our own DLL base and syscall stub - exclude from search
     HMODULE selfMod = GetModuleHandleW(nullptr);
     const uintptr_t selfBase = reinterpret_cast<uintptr_t>(selfMod);
-    const uintptr_t selfEnd = selfBase + 0x100000;
-
-    // Compute the expected result for a given leaf/sub and return the patched value.
-    // reg: 0=EAX, 1=EBX, 2=ECX, 3=EDX. Returns true if the value should be patched.
-    auto computePatch = [](uint32_t leaf, uint32_t sub, int reg, uint32_t curVal, uint32_t& newVal) noexcept -> bool {
-        int r[4] = { static_cast<int>(curVal), 0, 0, 0 };
-        // Call SpoofCpuid with the current value as EAX (leaf is already in leaf param)
-        // We need to simulate SpoofCpuid logic here without calling __cpuid
-        uint32_t eax = curVal, ebx = 0, ecx = 0, edx = 0;
-        if (leaf == 0) {
-            eax = (curVal < 7) ? 7 : curVal;
-        } else if (leaf == 1) {
-            ecx = curVal | (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
-        } else if (leaf == 7 && sub == 0) {
-            // Check if host supports leaf 7
-            int m[4]; __cpuid(m, 0);
-            if (static_cast<uint32_t>(m[0]) < 7) { eax = ebx = ecx = edx = 0; }
-            ebx = curVal | (1u << 3) | (1u << 8);  // BMI1 | BMI2
-            if (g_spoofAvx2) ebx |= (1u << 5);      // AVX2
-            // Clear all AVX-512 bits
-            ebx &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
-            ecx &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
-            edx &= ~((1u << 2) | (1u << 3) | (1u << 8));
-        } else if (leaf == 0x80000001u) {
-            ecx = curVal | (1u << 5);  // LZCNT
-        } else if (leaf == 0x80000007u) {
-            // Leaf 7 extended: clear AVX-512 bits
-            ebx &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
-        }
-        uint32_t* vals[4] = { &eax, &ebx, &ecx, &edx };
-        newVal = *vals[reg];
-        return newVal != curVal;
-    };
+    const uintptr_t selfEnd = selfBase + 0x100000;  // DLL is ~1 MB
 
     for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -5175,10 +5133,12 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
+        // Skip our own DLL region
         if (cursor >= selfBase && cursor < selfEnd) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
         }
+        // Skip our syscall stub at 0x180000
         if (cursor >= 0x180000 && cursor < 0x190000) {
             cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             continue;
@@ -5186,7 +5146,7 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
         const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
         const uintptr_t regionEnd = regionStart + mbi.RegionSize;
         const size_t totalPages = (regionEnd - regionStart) / 0x1000;
-        const size_t pagesToScan = std::min<size_t>(totalPages, 256);
+        const size_t pagesToScan = std::min<size_t>(totalPages, 256);  // cap per region
 
         for (size_t pg = 0; pg < pagesToScan; ++pg) {
             const uintptr_t pageAddr = regionStart + pg * 0x1000;
@@ -5198,111 +5158,30 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
 
             uint8_t* page = reinterpret_cast<uint8_t*>(pageAddr);
             __try {
-                // === CPUID leaf handler scan ===
-                // Search for "mov eax, <leaf>" (B8 imm32) where leaf is a known CPUID leaf.
-                // Then scan forward for ALL "mov reg, imm32" (BB=ebx, B9=ecx, BA=edx, B8=eax) and patch.
-                for (size_t k = 0; k + 5 <= 0x1000; ++k) {
-                    if (page[k] != 0xB8) continue;
-                    const uint32_t leaf = *reinterpret_cast<const uint32_t*>(page + k + 1);
+                // Strict filter for leaf 7 EBX constant:
+                // - BMI1 (bit 3 = 0x8) must be set
+                // - BMI2 (bit 8 = 0x100) must be set
+                // - AVX2 (bit 5 = 0x20) must be UNSET
+                // - At least one additional bit beyond BMI1/BMI2 must be set
+                //   (real leaf 7 EBX has more bits than just BMI1+BMI2)
+                // - Value should not be all-ones or all-zeros
+                for (size_t k = 0; k + 4 <= 0x1000; ++k) {
+                    const uint32_t val = *reinterpret_cast<const uint32_t*>(page + k);
+                    if (!(val & 0x8)) continue;          // BMI1 required
+                    if (!(val & 0x100)) continue;        // BMI2 required
+                    if ((val & 0x20)) continue;           // AVX2 must be unset
+                    const uint32_t extraBits = val & ~(0x8 | 0x100);  // bits beyond BMI1/BMI2
+                    if (extraBits == 0) continue;         // need at least one more bit
+                    if (val == 0 || val == 0xFFFFFFFF) continue;
 
-                    // Only process known CPUID leaves
-                    const bool knownLeaf = (leaf == 0 || leaf == 1 || leaf == 7 ||
-                                            leaf == 0x80000001u || leaf == 0x80000007u || leaf == 0xD);
-                    if (!knownLeaf) continue;
-
-                    // For leaf 7, the sub-leaf is in ECX (0 for basic, 1 for extended).
-                    // We treat sub=0 for leaf 7 (the most common case).
-                    const uint32_t sub = (leaf == 7) ? 0 : 0;
-
-                    // Scan forward 64 bytes for ALL "mov reg, imm32" instructions.
-                    // BB = mov ebx, imm32 (reg 1)
-                    // B9 = mov ecx, imm32 (reg 2)
-                    // BA = mov edx, imm32 (reg 3)
-                    // B8 = mov eax, imm32 (reg 0) - but careful: this could be another leaf load
-                    const size_t searchEnd = (k + 5 + 64 < 0x1000) ? k + 5 + 64 : 0x1000;
-                    for (size_t s = k + 5; s + 5 <= searchEnd; ++s) {
-                        uint8_t mop = page[s];
-                        int reg = -1;
-                        if (mop == 0xBB) reg = 1;
-                        else if (mop == 0xB9) reg = 2;
-                        else if (mop == 0xBA) reg = 3;
-                        else if (mop == 0xB8) reg = 0;
-                        if (reg < 0) continue;
-
-                        uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
-                        uint32_t newVal = 0;
-                        if (computePatch(leaf, sub, reg, curVal, newVal)) {
-                            DWORD oldProt = 0;
-                            if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
-                                *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
-                                DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
-                                Log("VMProtect CPUID hypervisor: leaf=0x%08X reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
-                                    leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
-                                ++nPatched;
-                            }
-                        }
-                    }
-                }
-
-                // === Also search for "cmp eax, <leaf>" dispatch pattern ===
-                // cmp eax, 7 = 0F F8 07; cmp eax, 1 = 0F F8 01; cmp eax, 0 = 0F F8 00
-                // After the compare, VMProtect may load constants. Scan forward for mov reg, imm32.
-                for (size_t k = 0; k + 3 <= 0x1000; ++k) {
-                    if (page[k] != 0x0F || page[k + 1] != 0xF8) continue;
-                    const uint8_t leafByte = page[k + 2];
-                    uint32_t leaf = 0;
-                    if (leafByte == 0x00) leaf = 0;
-                    else if (leafByte == 0x01) leaf = 1;
-                    else if (leafByte == 0x07) leaf = 7;
-                    else continue;
-
-                    const uint32_t sub = 0;
-                    const size_t searchEnd = (k + 3 + 64 < 0x1000) ? k + 3 + 64 : 0x1000;
-                    for (size_t s = k + 3; s + 5 <= searchEnd; ++s) {
-                        uint8_t mop = page[s];
-                        int reg = -1;
-                        if (mop == 0xBB) reg = 1;
-                        else if (mop == 0xB9) reg = 2;
-                        else if (mop == 0xBA) reg = 3;
-                        else if (mop == 0xB8) reg = 0;
-                        if (reg < 0) continue;
-
-                        uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
-                        uint32_t newVal = 0;
-                        if (computePatch(leaf, sub, reg, curVal, newVal)) {
-                            DWORD oldProt = 0;
-                            if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
-                                *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
-                                DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
-                                Log("VMProtect CPUID hypervisor: cmp eax,%d reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
-                                    leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
-                                ++nPatched;
-                            }
-                        }
-                    }
-                }
-
-                // === XGETBV handler scan ===
-                // Search for XGETBV (0F 01 D0) followed by "mov eax, imm32" (B8 imm32).
-                // Patch XCR0 to include AVX bit (0x4) if x87+SSE are set.
-                for (size_t k = 0; k + 3 <= 0x1000; ++k) {
-                    if (page[k] != 0x0F || page[k + 1] != 0x01 || page[k + 2] != 0xD0) continue;
-                    const size_t se = (k + 3 + 32 < 0x1000) ? k + 3 + 32 : 0x1000;
-                    for (size_t s = k + 3; s + 5 <= se; ++s) {
-                        if (page[s] != 0xB8) continue;
-                        const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
-                        // XCR0 should have x87 (0x1) | SSE (0x2) | AVX (0x4) = 0x7 minimum
-                        if (!(val & 0x4) && (val & 0x3) == 0x3) {
-                            const uint32_t patched = val | 0x4;
-                            DWORD oldProt = 0;
-                            if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
-                                *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
-                                DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
-                                Log("VMProtect XGETBV hypervisor: patched XCR0 0x%08X -> 0x%08X at %p\r\n",
-                                    val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
-                                ++nPatched;
-                            }
-                        }
+                    uint32_t patched = val | 0x20;
+                    DWORD oldProt = 0;
+                    if (DirectVirtualProtect(page + k, 4, PAGE_READWRITE, &oldProt)) {
+                        *reinterpret_cast<uint32_t*>(page + k) = patched;
+                        DirectVirtualProtect(page + k, 4, static_cast<DWORD>(oldProt), &oldProt);
+                        Log("VMProtect CPUID: patched AVX2 (0x20) into EBX 0x%08X -> 0x%08X at %p\r\n",
+                            val, patched, reinterpret_cast<void*>(pageAddr + k));
+                        ++nPatched;
                     }
                 }
             } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -5313,15 +5192,8 @@ static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
         cursor = regionEnd;
         if (cursor > 0x7FFFFFFFFFF0000ull) break;
     }
-
-    if (nPatched > 0)
-        Log("VMProtect hypervisor scan: %zu CPUID/XGETBV constant(s) patched across %zu region(s)\r\n", nPatched, regionsScanned);
-    else
-        Log("VMProtect hypervisor scan: no CPUID/XGETBV constants patched (%zu region(s) scanned)\r\n", regionsScanned);
-
     return regionsScanned;
 }
-
 
 // Byte-pattern detection at b[k] (same patterns as the original whole-module scan). `secLen` bounds the
 // lookahead reads, so a pattern straddling the end of the scanned page is still recognised when the rest
