@@ -123,6 +123,235 @@ void Log(const char* fmt, ...) noexcept {
     WriteFile(g_logFile, buf, static_cast<DWORD>(n), &w, nullptr);
 }
 
+// --- Direct NtProtectVirtualMemory syscall (bypasses packer detours on the export) ---
+// The packer detours both kernel32!VirtualProtect and ntdll!NtProtectVirtualMemory, so every
+// VirtualProtect call crashes through the detours trampoline. We parse the on-disk ntdll.dll
+// (unhooked) for the NtProtectVirtualMemory syscall number and build a direct syscall stub,
+// bypassing the hooked export entirely.
+static uint8_t* g_vpStub = nullptr;          // direct syscall stub: shuffle regs, mov eax,imm, syscall, ret
+typedef LONG (WINAPI* NtPV_t)(HANDLE, PVOID*, PULONG, ULONG, PULONG);
+static bool FindNtPVSyscallNumber(uint32_t& syscallNum, uint8_t** stubAddrOut = nullptr) noexcept {
+    // Read the syscall number from the LOADED ntdll.dll (not the on-disk file - File I/O in the
+    // target process may fail). The packer detours NtProtectVirtualMemory's export with a
+    // detours-style hook (48 FF 25 = jmp [rip+...]). We follow that jump to the trampoline,
+    // where the original stub bytes (mov r10,rcx; mov eax,imm32; syscall; ret) are preserved.
+    // Read the syscall number from the LOADED ntdll.dll (not the on-disk file - File I/O in the
+    // target process may fail). The packer detours NtProtectVirtualMemory's export with a
+    // detours-style hook (48 FF 25 = jmp [rip+...]). We follow that jump to the trampoline,
+    // where the original stub bytes (mov eax, imm32; syscall) are preserved, and extract the
+    // syscall number from there.
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    auto* base = reinterpret_cast<uint8_t*>(ntdll);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew > 0x1000) return false;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    auto& expDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress || !expDir.Size) return false;
+    auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
+    const uint32_t expStart = expDir.VirtualAddress, expEnd = expDir.VirtualAddress + expDir.Size;
+    auto* names = reinterpret_cast<const uint32_t*>(base + exp->AddressOfNames);
+    auto* funcs = reinterpret_cast<const uint32_t*>(base + exp->AddressOfFunctions);
+    auto* ords  = reinterpret_cast<const uint16_t*>(base + exp->AddressOfNameOrdinals);
+    uint32_t exportRva = 0;
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        const char* name = reinterpret_cast<const char*>(base + names[i]);
+        if (strcmp(name, "NtProtectVirtualMemory") != 0) continue;
+        exportRva = funcs[ords[i]];
+        if (exportRva >= expStart && exportRva < expEnd) return false;  // forwarder
+        break;
+    }
+    if (!exportRva) return false;
+    auto* stubAddr = base + exportRva;
+    Log("FindNtPV: export RVA=0x%X stubAddr=%p first3=%02X %02X %02X\r\n",
+        exportRva, stubAddr, stubAddr[0], stubAddr[1], stubAddr[2]);
+    // Check if the stub is detoured: first bytes 48 FF 25 = jmp [rip+disp32]
+    if (stubAddr[0] == 0x48 && stubAddr[1] == 0xFF && stubAddr[2] == 0x25) {
+        int32_t disp = *reinterpret_cast<const int32_t*>(stubAddr + 3);
+        auto* indirectAddr = stubAddr + 7 + disp;
+        uint64_t trampAddr = *reinterpret_cast<const uint64_t*>(indirectAddr);
+        auto* tramp = reinterpret_cast<const uint8_t*>(trampAddr);
+        Log("FindNtPV: trampoline at %p, first 16 bytes: %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+            trampAddr, tramp[0], tramp[1], tramp[2], tramp[3], tramp[4], tramp[5], tramp[6], tramp[7]);
+        // Trampoline contains original stub bytes: mov r10,rcx; mov eax,imm32; syscall; ret
+        for (int off = 0; off < 32; ++off) {
+            if (tramp[off] == 0xB8) {
+                syscallNum = *reinterpret_cast<const uint32_t*>(tramp + off + 1);
+                for (int j = off + 5; j < off + 18 && j < 32; ++j) {
+                    if (tramp[j] == 0x0F && tramp[j + 1] == 0x05) {
+                        if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(tramp) + off - 3;
+                        Log("FindNtPV: found pattern at tramp+%d, num=%lu, syscall at +%d, stubAddrOut=%p\r\n",
+                            off, static_cast<unsigned long>(syscallNum), j - off, stubAddrOut ? *stubAddrOut : nullptr);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    Log("FindNtPV: export NOT detoured, scanning directly\r\n");
+    // Dump first 32 bytes of the export stub
+    Log("FindNtPV: export stub first 32 bytes: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+        stubAddr[0], stubAddr[1], stubAddr[2], stubAddr[3], stubAddr[4], stubAddr[5], stubAddr[6], stubAddr[7],
+        stubAddr[8], stubAddr[9], stubAddr[10], stubAddr[11], stubAddr[12], stubAddr[13], stubAddr[14], stubAddr[15]);
+    Log("FindNtPV: export stub bytes 16-31: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+        stubAddr[16], stubAddr[17], stubAddr[18], stubAddr[19], stubAddr[20], stubAddr[21], stubAddr[22], stubAddr[23],
+        stubAddr[24], stubAddr[25], stubAddr[26], stubAddr[27], stubAddr[28], stubAddr[29], stubAddr[30], stubAddr[31]);
+    // Check if it's already a full ntdll-style stub: mov r10,rcx; mov eax,imm32; ...
+    // The standard ntdll stub format is:
+    //   mov r10, rcx     ; 4C 8B D1 (or 45 8A D1)
+    //   mov eax, imm32   ; B8 <num>
+    //   test byte [...]  ; F6 04 25 ... (kiSystemService check, may be absent)
+    //   jne +offset     ; 75 <off> (may be absent)
+    //   syscall         ; 0F 05
+    //   ret              ; C3
+    // The syscall number is ALWAYS at offset 4 (after B8 imm32).
+    // The B8<imm32> may not be immediately followed by 0F 05 due to the test/jne.
+    if ((stubAddr[0] == 0x4C && stubAddr[1] == 0x8B && stubAddr[2] == 0xD1) ||
+        (stubAddr[0] == 0x45 && stubAddr[1] == 0x8A && stubAddr[2] == 0xD1)) {
+        if (stubAddr[3] == 0xB8) {
+            syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + 4);
+            if (stubAddrOut) *stubAddrOut = stubAddr;
+            Log("FindNtPV: mov r10,rcx + B8 detected, num=%lu, using original stub directly\r\n",
+                static_cast<unsigned long>(syscallNum));
+            return true;
+        }
+    }
+    // Broader scan: look for B8<imm32> in first 64 bytes, followed by (optional test/jne) 0F 05
+    for (int off = 0; off < 59; ++off) {
+        if (stubAddr[off] == 0xB8) {
+            syscallNum = *reinterpret_cast<const uint32_t*>(stubAddr + off + 1);
+            // Verify there's a syscall somewhere within the next 12 bytes
+            for (int j = off + 5; j < off + 18 && j < 64; ++j) {
+                if (stubAddr[j] == 0x0F && stubAddr[j + 1] == 0x05) {
+                    if (stubAddrOut) *stubAddrOut = const_cast<uint8_t*>(stubAddr) + off - 3;
+                    Log("FindNtPV: found B8 at stub+%d, num=%lu, syscall at +%d, stubAddrOut=%p\r\n",
+                        off, static_cast<unsigned long>(syscallNum), j - off, stubAddrOut ? *stubAddrOut : nullptr);
+                    return true;
+                }
+            }
+        }
+    }
+    // Fallback: hardcoded syscall number for NtProtectVirtualMemory on x64 Windows 10/11
+    syscallNum = 0x75;   // 117 - stable across Windows 10 1809+ and Windows 11
+    Log("FindNtPV: FALLBACK used, num=%lu (trampoline scan failed)\r\n", static_cast<unsigned long>(syscallNum));
+    return true;
+}
+static bool BuildVpSyscallStub() noexcept {
+    if (g_vpStub) return true;
+    uint32_t num = 0;
+    uint8_t* origStub = nullptr;
+    if (!FindNtPVSyscallNumber(num, &origStub)) { Log("direct syscall: NtProtectVirtualMemory syscall number not found\r\n"); return false; }
+    // Try using the original ntdll stub from the trampoline directly.
+    // This guarantees correct bytecode and bypasses any packer SSDT hook on
+    // our own allocated memory. The trampoline stub is 11 bytes: mov r10,rcx;
+    // mov eax,imm32; syscall; ret.
+    if (origStub) {
+        // Use the original ntdll stub from the trampoline directly.
+        // FindNtPVSyscallNumber already verified the B8<imm32>0F05 pattern exists,
+        // and stubAddrOut points to 3 bytes before it (the mov r10,rcx prefix).
+        // Don't require exact byte matching - the mov r10,rcx encoding can vary.
+        // Just verify the syscall+ret tail is present.
+        if (origStub[8] == 0x0F && origStub[9] == 0x05 && origStub[10] == 0xC3) {
+            g_vpStub = origStub;
+            Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using original trampoline stub at %p, bytes: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X)\r\n",
+                static_cast<unsigned long>(num), origStub,
+                origStub[0], origStub[1], origStub[2], origStub[3], origStub[4],
+                origStub[5], origStub[6], origStub[7], origStub[8], origStub[9], origStub[10]);
+            return true;
+        }
+        Log("direct syscall: original stub found at %p but tail bytes invalid (%02X %02X %02X), falling back to self-built\r\n",
+            origStub, origStub[8], origStub[9], origStub[10]);
+    }
+    // Fallback: build our own minimal syscall stub - identical to ntdll's own stub.
+    // The Windows x64 syscall convention uses R10 for arg1 (RCX is clobbered by
+    // the syscall return address), but RDX/R8/R9/stack are the SAME as the x64
+    // calling convention. So NO register shuffling is needed - only move arg1
+    // from RCX to R10. Extra shuffle moves corrupt args 2-5 → access violation.
+    //
+    //   mov r10, rcx     ; 45 8A D1  (REX.W=1, REX.R=1: 64-bit, reg=r10, r/m=rcx)
+    //   mov eax, imm32   ; B8 <num>
+    //   syscall          ; 0F 05
+    //   ret              ; C3
+    //
+    // CRITICAL: 44 8A D1 has REX.W=0 (32-bit mov r10d, ecx) which zero-extends
+    // and truncates the 64-bit process handle. Must use 45 8A D1 (W=1, 64-bit).
+    // NOTE: VirtualAlloc may be hooked by the packer and return its own region
+    // (observed: stub at 0x180000, same as packer trampoline region). The packer
+    // can then modify our stub bytes. Prefer the original ntdll trampoline stub.
+    g_vpStub = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!g_vpStub) return false;
+    Log("direct syscall: VirtualAlloc returned %p for self-built stub\r\n", g_vpStub);
+    auto* s = g_vpStub;
+    s[0] = 0x45; s[1] = 0x8A; s[2] = 0xD1;
+    s[3] = 0xB8;
+    *reinterpret_cast<uint32_t*>(s + 4) = num;
+    s[8] = 0x0F; s[9] = 0x05;
+    s[10] = 0xC3;
+    FlushInstructionCache(GetCurrentProcess(), g_vpStub, 64);
+    Log("direct syscall: NtProtectVirtualMemory syscall stub built (num=%lu, using self-built stub)\r\n", static_cast<unsigned long>(num));
+    return true;
+}
+// Direct VirtualProtect replacement - same signature, bypasses packer detours.
+static BOOL DirectVirtualProtect(LPVOID lpAddr, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect) noexcept {
+    HANDLE hProc = GetCurrentProcess();
+    MEMORY_BASIC_INFORMATION mbi{};
+    SIZE_T vqStatus = VirtualQuery(lpAddr, &mbi, sizeof(mbi));
+    // Log suppressed for hot path - only log on failure
+    PVOID base = lpAddr;
+    ULONG len = static_cast<ULONG>(dwSize);
+    ULONG newProt = flNewProtect;
+    ULONG oldProt = 0;
+
+    // Method 1: kernel32!VirtualProtect (standard Windows API).
+    // The packer hooks the SSDT, so direct syscalls fail with STATUS_OBJECT_TYPE_MISMATCH.
+    // kernel32!VirtualProtect might go through a different code path or the packer
+    // might not have hooked it at the kernel32 level.
+    static auto fnVP = reinterpret_cast<BOOL (WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD)>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "VirtualProtect"));
+    if (fnVP) {
+        DWORD oldProt32 = 0;
+        BOOL result = fnVP(lpAddr, dwSize, flNewProtect, &oldProt32);
+        if (!result) Log("DirectVirtualProtect: kernel32!VirtualProtect FAILED for %p\r\n", lpAddr);
+        if (result) {
+            if (lpflOldProtect) *lpflOldProtect = oldProt32;
+            return TRUE;
+        }
+        Log("DirectVirtualProtect: kernel32!VirtualProtect failed, trying ntdll export\r\n");
+    } else {
+        Log("DirectVirtualProtect: kernel32!VirtualProtect not found\r\n");
+    }
+
+    // Method 2: call NtProtectVirtualMemory via GetProcAddress.
+    // The export is NOT detoured, but the SSDT is hooked so this may still fail.
+    static auto fnNtPV = reinterpret_cast<NtPV_t>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtProtectVirtualMemory"));
+    if (fnNtPV) {
+        Log("DirectVirtualProtect: trying via GetProcAddress export at %p\r\n", (void*)fnNtPV);
+        LONG status = fnNtPV(hProc, &base, &len, newProt, &oldProt);
+        Log("DirectVirtualProtect: export-call status=0x%08lX oldProt=0x%lX base_after=%p len_after=%lu\r\n",
+            static_cast<unsigned long>(status), static_cast<unsigned long>(oldProt), base, len);
+        if (status >= 0) {
+            if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
+            return TRUE;
+        }
+        Log("DirectVirtualProtect: export call failed, trying syscall stub\r\n");
+    } else {
+        Log("DirectVirtualProtect: GetProcAddress failed for NtProtectVirtualMemory\r\n");
+    }
+
+    // Method 3: use our syscall stub (num=80, no test/jne prefix)
+    if (!g_vpStub) { Log("DirectVirtualProtect: stub not built\r\n"); return FALSE; }
+    auto stub = reinterpret_cast<NtPV_t>(g_vpStub);
+    LONG status = stub(hProc, &base, &len, newProt, &oldProt);
+    Log("DirectVirtualProtect: syscall status=0x%08lX oldProt=0x%lX base_after=%p len_after=%lu\r\n",
+        static_cast<unsigned long>(status), static_cast<unsigned long>(oldProt), base, len);
+    if (status < 0) return FALSE;
+    if (lpflOldProtect) *lpflOldProtect = static_cast<DWORD>(oldProt);
+    return TRUE;
+}
+
+
 void SetStatus(DWORD error, const char* message) noexcept {
     if (error != ERROR_SUCCESS && !g_quiet) Log("[err %lu] %s\r\n", static_cast<unsigned long>(error), message ? message : "");
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_lastError), static_cast<LONG>(error));
@@ -545,7 +774,7 @@ public:
         void* dst = reinterpret_cast<void*>(m_helperVA);
         std::memcpy(dst, FmaBlob(), kFmaBlobBytes);
         DWORD oldProtect{};
-        if (!VirtualProtect(dst, EMU_HELPER_BYTES, PAGE_EXECUTE_READ, &oldProtect)) {
+        if (!DirectVirtualProtect(dst, EMU_HELPER_BYTES, PAGE_EXECUTE_READ, &oldProtect)) {
             m_helperVA = 0;
             return false;
         }
@@ -1968,8 +2197,7 @@ bool EmulateAVX_FP_Imm(asmjit::x86::Assembler& a, asmjit::InstId sseInstId,
         return true;
     }
 	
-	//====================================================================================================
-	    // movbe r, m  /  movbe m, r  (flags are not touched)
+	//=============================================================================================	    // movbe r, m  /  movbe m, r  (flags are not touched)
     bool EmulateMovbe(asmjit::x86::Assembler& a, const std::vector<ZydisDecodedOperand>& ops,
         asmjit::Operand& op0, asmjit::Operand& op1) {
         if (ops.size() < 2) return false;
@@ -2042,8 +2270,7 @@ bool EmulateAVX_FP_Imm(asmjit::x86::Assembler& a, asmjit::InstId sseInstId,
         return true;
     }
 	
-//=====================================================================================================
-	
+//==============================================================================================	
 	
 	
 
@@ -4226,7 +4453,7 @@ static bool EnsureWritable(uintptr_t addr, size_t len) noexcept {
     for (uintptr_t pg = first; pg <= last; pg += 0x1000) {
         if (g_rwxPages.count(pg)) continue;
         DWORD old{};
-        if (!VirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &old)) return false;
+        if (!DirectVirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &old)) return false;
         try { g_rwxPages.insert(pg); } catch (...) {}
     }
     return true;
@@ -4345,7 +4572,7 @@ static void BoostAudioThreads() noexcept {
 // CPUID cannot be trapped by the CPU, and TZCNT/LZCNT silently execute as BSF/BSR on old CPUs,
 // so these instructions are found by walking functions from the PE exception table.
 // ---------------------------------------------------------------------------------------------
-enum TrapKind : uint8_t { kTrapCpuid = 1, kTrapXgetbv, kTrapTzcnt, kTrapLzcnt };
+enum TrapKind : uint8_t { kTrapCpuid = 1, kTrapXgetbv, kTrapTzcnt, kTrapLzcnt, kTrapEntry };
 struct TrapInfo {
     uint8_t kind{}, len{}, origByte{}, opSize{};
     int8_t dst{-1}, srcReg{-1}, base{-1}, index{-1};
@@ -4355,9 +4582,45 @@ struct TrapInfo {
 };
 SRWLOCK g_trapLock = SRWLOCK_INIT;
 std::unordered_map<uintptr_t, TrapInfo> g_traps;
+std::unordered_set<uintptr_t> g_scannedPages;   // trap-scanned pages (absolute page starts); guarded by g_trapLock
 int g_spoofMode = 1;                 // 0 = truthful, 1 = spoof every CPUID site in the exe, 2 = only sites listed in SpoofSites
 int g_spoofAvx2 = 1; // 1 = объявлять AVX2; 0 = только SSE4.2 + AVX128 (для игр с быстрым fallback-кодом)
 uintptr_t g_exeBase = 0;
+volatile LONG g_entryWatchArmed = 0;   // DR0 (entry execute) + DR2/DR3 (.text write watchpoints) armed
+volatile LONG g_pageProtectionActive = 0;  // image .text pages protected as EXECUTE_READ; writes AV -> per-page DR2 scan
+uintptr_t g_pageWriteTrapPage = 0;     // page armed with the per-page DR2 write trap (current thread)
+volatile LONG g_pageWriteTrapArmed = 0;// per-page DR2 write trap is armed (distinguishes it from the entry watchpoint DR2)
+volatile LONG g_allPrivateScanned = 0;  // MEM_PRIVATE region scan state
+volatile DWORD g_lastPrivateScan = 0;    // last periodic scan time (ms)
+volatile DWORD g_lastCpuidPatchScan = 0;  // last CPUID patch re-scan time (ms)
+volatile LONG g_cpuidPatchActive = 0;     // CPUID patch periodic scan active
+volatile DWORD g_lastVerifyScan = 0;       // last fast verify-and-repatch time (ms)
+
+// Tracked patched sites: VMProtect re-encrypts/restores patched CPUID constants after VM entry.
+// We record each patched address + expected value and periodically verify them, re-patching
+// any that VMProtect has restored. This is much faster than a full memory scan.
+struct PatchSite {
+    uintptr_t addr;       // absolute address of the patched 4-byte constant
+    uint32_t  expected;   // the value we wrote
+    uint32_t  leaf;       // CPUID leaf (for diagnostics)
+    int       reg;        // 0=EAX, 1=EBX, 2=ECX, 3=EDX
+};
+static std::vector<PatchSite> g_patchedSites;
+static SRWLOCK g_patchSitesLock = SRWLOCK_INIT;
+
+// VM stub write watchpoints: after the entry scan, the game-image watchpoints are disarmed.
+// We re-arm DR2/DR3 as write watchpoints on the VM stub pages containing critical CPUID
+// constants (leaf 7 EBX = AVX2). When VMProtect decrypts the VM stub (writes decrypted code
+// to the page), the watchpoint fires and we re-scan+re-patch that page immediately — before
+// the VM executes and reads the (now restored) original constants.
+volatile LONG g_vmStubWatchArmed = 0;   // DR2/DR3 armed on VM stub pages
+uintptr_t g_vmStubWatchPages[2]{};      // the two VM stub pages being watched
+volatile DWORD g_vmStubWatchLastFire = 0; // last time a VM stub watchpoint fired (ms)
+uintptr_t g_watchAddr = 0;             // current leading watchpoint page (diagnostics)
+uintptr_t g_watchEnd = 0;              // one past the last executable page (watchpoint limit)
+uintptr_t g_watchEntry = 0;            // exe entry used for DR0 (header-independent)
+volatile LONG g_entryScanBusy = 0;     // re-entrancy guard for the entry/watch VEH scans
+volatile LONG g_prescanPending = 0;    // prescan requested (entry scan fired / module fully decrypted)
 uint32_t g_spoofRvas[64]{};
 uint32_t g_spoofRvaCount = 0;
 volatile LONG g_cpuidLogged = 0;
@@ -4397,6 +4660,16 @@ static void SpoofCpuid(int r[4], uint32_t leaf, uint32_t sub) noexcept {
     }
 }
 
+static bool RestoreTrapAt(uintptr_t addr) noexcept;
+static bool RunEntryScan(uintptr_t triggerAddr) noexcept;
+static void AdvanceEntryWatchpoints() noexcept;
+static void DisarmEntryBreakpoint() noexcept;
+static void SelectVmStubWatchPages() noexcept;
+static void ArmVmStubWatchpoints() noexcept;
+static void DisarmVmStubWatchpoints() noexcept;
+static uintptr_t ResolveRegionAround(uintptr_t addr) noexcept;
+static size_t ProtectImageTextPages() noexcept;
+
 static LONG HandleTrapBreakpoint(EXCEPTION_POINTERS* ep) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
     TrapInfo ti;
@@ -4429,6 +4702,23 @@ const bool isExe = (ti.modBase == 0 || ti.modBase == g_exeBase);
         c->Rax = (static_cast<uint32_t>(c->Rcx) == 0) ? 7 : 0;   // XCR0 = x87|SSE|AVX
         c->Rdx = 0;
         break;
+    case kTrapEntry: {
+        // 0xCC on the exe entry: the entry page is decrypted, restore the original byte (it will be
+        // re-scanned by the incremental worker / entry scan) and scan the decrypted pages now.
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+        if (!RestoreTrapAt(addr)) return EXCEPTION_CONTINUE_SEARCH;
+        RunEntryScan(addr);
+        // Clear DR0 (entry execute) from the current thread's context. No VM stub write
+        // watchpoints are armed (g_vmStubWatchArmed=0) — arming them on the entry region
+        // causes an infinite trap loop because VMProtect writes there on every VM cycle.
+        // The worker thread's periodic scans handle re-patching via VerifyAndRepatchSites
+        // and ScanAndPatchVmProtectCpuid.
+        ep->ContextRecord->Dr0 = 0;
+        ep->ContextRecord->Dr2 = 0;
+        ep->ContextRecord->Dr3 = 0;
+        ep->ContextRecord->Dr7 = ep->ContextRecord->Dr7 & ~(0x1u | 0x60010u | 0x180040u);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     case kTrapTzcnt:
     case kTrapLzcnt: {
         uint64_t v;
@@ -4494,13 +4784,31 @@ static bool InstallTrap(uintptr_t addr, uint8_t kind, const ZydisDecodedInstruct
     ReleaseSRWLockExclusive(&g_trapLock);
     auto* p = reinterpret_cast<uint8_t*>(addr);
     DWORD oldProt{};
-    if (!VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+    if (!DirectVirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
         AcquireSRWLockExclusive(&g_trapLock); g_traps.erase(addr); ReleaseSRWLockExclusive(&g_trapLock);
         return false;
     }
     *p = 0xCC;
     FlushInstructionCache(GetCurrentProcess(), p, 1);
-    DWORD ig{}; VirtualProtect(p, 1, oldProt, &ig);
+    DWORD ig{}; DirectVirtualProtect(p, 1, oldProt, &ig);
+    return true;
+}
+
+// Restore a single 0xCC trap (rewrite the original byte, drop the entry from g_traps). Used by the
+// entry-trap VEH path so the entry byte is not left as 0xCC once it has fired.
+static bool RestoreTrapAt(uintptr_t addr) noexcept {
+    AcquireSRWLockExclusive(&g_trapLock);
+    auto it = g_traps.find(addr);
+    if (it == g_traps.end()) { ReleaseSRWLockExclusive(&g_trapLock); return false; }
+    const uint8_t origByte = it->second.origByte;
+    g_traps.erase(it);
+    ReleaseSRWLockExclusive(&g_trapLock);
+    auto* p = reinterpret_cast<uint8_t*>(addr);
+    DWORD oldProt{};
+    if (!DirectVirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+    *p = origByte;
+    FlushInstructionCache(GetCurrentProcess(), p, 1);
+    DWORD ig{}; DirectVirtualProtect(p, 1, oldProt, &ig);
     return true;
 }
 
@@ -4509,10 +4817,10 @@ static void RestoreTraps() noexcept {
     for (auto& kv : g_traps) {
         auto* p = reinterpret_cast<uint8_t*>(kv.first);
         DWORD oldProt{};
-        if (VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        if (DirectVirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
             *p = kv.second.origByte;
             FlushInstructionCache(GetCurrentProcess(), p, 1);
-            DWORD ig{}; VirtualProtect(p, 1, oldProt, &ig);
+            DWORD ig{}; DirectVirtualProtect(p, 1, oldProt, &ig);
         }
     }
     g_traps.clear();
@@ -4531,7 +4839,10 @@ static bool LooksLikeCode(const uint8_t* b, size_t n) noexcept {
 static uint64_t SampleHash(HMODULE mod) noexcept {
     uint64_t h = 1469598103934665603ull;
     auto* base = reinterpret_cast<const uint8_t*>(mod);
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return 0;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) || sec[i].Misc.VirtualSize < 4096) continue;
@@ -4548,7 +4859,13 @@ static uint64_t SampleHash(HMODULE mod) noexcept {
 
 static bool ModuleCodeLooksReady(HMODULE mod) noexcept {
     auto* base = reinterpret_cast<const uint8_t*>(mod);
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    // PE headers may be OBFUSCATED in packed exes - reading NumberOfSections from garbage could walk
+    // off the image. If the headers do not look valid, assume the module is packed/encrypted (the safe
+    // assumption: it routes into the incremental watchpoint/scan path instead of a blind full scan).
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return false;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) || sec[i].Misc.VirtualSize < 4096) continue;
@@ -4559,68 +4876,1707 @@ static bool ModuleCodeLooksReady(HMODULE mod) noexcept {
     return true;
 }
 
-static void ScanModuleForTraps(HMODULE mod) noexcept {
-    auto* base = reinterpret_cast<const uint8_t*>(mod);
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-    const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-    if (!dd.VirtualAddress || !dd.Size) { Log("module has no exception directory; traps not installed\r\n"); return; }
-    auto* rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
-    const size_t nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
-    auto* sec = IMAGE_FIRST_SECTION(nt);
-    size_t nCpuid = 0, nXgetbv = 0, nTz = 0, nLz = 0;
-    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
-        if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-        const uint8_t* b = base + sec[si].VirtualAddress;
-        const size_t sz = sec[si].Misc.VirtualSize;
-        for (size_t k = 3; k + 3 < sz; ++k) {
-            if (b[k] != 0x0F) continue;
-            const uint8_t o = b[k + 1];
-            size_t start = static_cast<size_t>(-1); size_t start2 = static_cast<size_t>(-1); uint8_t kind; ZydisMnemonic want;
-            if (o == 0xA2) { start = k; kind = kTrapCpuid; want = ZYDIS_MNEMONIC_CPUID; }
-            else if (o == 0x01 && b[k + 2] == 0xD0) { start = k; kind = kTrapXgetbv; want = ZYDIS_MNEMONIC_XGETBV; }
-            else if (o == 0xBC || o == 0xBD) {
-                if (b[k - 1] == 0xF3 && b[k - 2] == 0x66) start2 = k - 2;     // 66 F3 0F BC/BD (16-bit form, MSVC order)
-                if (b[k - 1] == 0xF3) start = k - 1;
-                else if ((b[k - 1] & 0xF0) == 0x40 && b[k - 2] == 0xF3) start = k - 2;
-                else if (b[k - 1] == 0x66 && b[k - 2] == 0xF3) start = k - 2;
-                else continue;
-                kind = (o == 0xBC) ? kTrapTzcnt : kTrapLzcnt;
-                want = (o == 0xBC) ? ZYDIS_MNEMONIC_TZCNT : ZYDIS_MNEMONIC_LZCNT;
-            } else continue;
+// Shared "verify + install" step: the candidate at module RVA `rva` must be a real `want` instruction at an
+// instruction boundary inside a RUNTIME_FUNCTION before a trap is placed on it. Encrypted bytes can never
+// pass the decode walk, so a false-positive pattern match on still-encrypted data is rejected here.
+static bool TryInstallTrapAt(HMODULE mod, const RUNTIME_FUNCTION* rf, size_t nrf, uint32_t rva,
+                             uint8_t kind, ZydisMnemonic want,
+                             size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+    size_t lo = 0, hi = nrf;                                   // last function with Begin <= rva
+    while (lo < hi) { const size_t mid = (lo + hi) / 2; if (rf[mid].BeginAddress <= rva) lo = mid + 1; else hi = mid; }
+    if (lo == 0) { Log("TryInstallTrapAt: RVA 0x%lX not in any function (lo=0, nrf=%zu)\r\n", static_cast<unsigned long>(rva), nrf); return false; }
+    const RUNTIME_FUNCTION& f = rf[lo - 1];
+    if (rva >= f.EndAddress) { Log("TryInstallTrapAt: RVA 0x%lX >= EndAddress 0x%lX (Begin=0x%lX)\r\n", static_cast<unsigned long>(rva), static_cast<unsigned long>(f.EndAddress), static_cast<unsigned long>(f.BeginAddress)); return false; }
+    if (rva - f.BeginAddress > (1u << 20)) { Log("TryInstallTrapAt: RVA 0x%lX too far from Begin 0x%lX\r\n", static_cast<unsigned long>(rva), static_cast<unsigned long>(f.BeginAddress)); return false; }
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(mod);
+    uintptr_t cur = reinterpret_cast<uintptr_t>(base) + f.BeginAddress;
+    const uintptr_t target = reinterpret_cast<uintptr_t>(base) + rva;
+    const uintptr_t end = reinterpret_cast<uintptr_t>(base) + f.EndAddress;
+    ZydisDecodedInstruction in{}; ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+    bool okWalk = true;
+    while (cur < target) {
+        if (!DecodeAt(reinterpret_cast<const uint8_t*>(cur), std::min<size_t>(kMaxInstruction, end - cur), in, ops)) { okWalk = false; break; }
+        cur += in.length;
+    }
+    if (!okWalk) { Log("TryInstallTrapAt: RVA 0x%lX - decode walk FAILED at 0x%lX (mod=%p)\r\n", static_cast<unsigned long>(rva), cur, mod); return false; }
+    if (cur != target) { Log("TryInstallTrapAt: RVA 0x%lX - walk ended at 0x%lX (not instruction boundary)\r\n", static_cast<unsigned long>(rva), static_cast<unsigned long>(cur)); return false; }
+    if (!DecodeAt(reinterpret_cast<const uint8_t*>(target), std::min<size_t>(kMaxInstruction, end - target), in, ops)) { Log("TryInstallTrapAt: RVA 0x%lX - target decode FAILED\r\n", static_cast<unsigned long>(rva)); return false; }
+    if (in.mnemonic != want) { Log("TryInstallTrapAt: RVA 0x%lX - decoded mnemonic 0x%lX != want 0x%lX\r\n", static_cast<unsigned long>(rva), static_cast<unsigned long>(in.mnemonic), static_cast<unsigned long>(want)); return false; }
+    if (!InstallTrap(target, kind, in, ops, reinterpret_cast<uintptr_t>(mod))) { Log("TryInstallTrapAt: RVA 0x%lX - InstallTrap FAILED\r\n", static_cast<unsigned long>(rva)); return false; }
+    if (kind == kTrapCpuid) ++nCpuid; else if (kind == kTrapXgetbv) ++nXgetbv;
+    else if (kind == kTrapTzcnt) ++nTz; else ++nLz;
+    return true;
+}
 
-            bool passDone = false;
-            for (int pass = 0; pass < 2 && !passDone; ++pass) {
-            const size_t st = pass ? start2 : start;
-            if (st == static_cast<size_t>(-1) || (pass && start == st)) continue;
-            const uint32_t rva = sec[si].VirtualAddress + static_cast<uint32_t>(st);
-            size_t lo = 0, hi = nrf;                                   // last function with Begin <= rva
-            while (lo < hi) { const size_t mid = (lo + hi) / 2; if (rf[mid].BeginAddress <= rva) lo = mid + 1; else hi = mid; }
-            if (lo == 0) continue;
-            const RUNTIME_FUNCTION& f = rf[lo - 1];
-            if (rva >= f.EndAddress || rva - f.BeginAddress > (1u << 20)) continue;
-            uintptr_t cur = reinterpret_cast<uintptr_t>(base) + f.BeginAddress;
-            const uintptr_t target = reinterpret_cast<uintptr_t>(base) + rva;
-            const uintptr_t end = reinterpret_cast<uintptr_t>(base) + f.EndAddress;
-            ZydisDecodedInstruction in{}; ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
-            bool okWalk = true;
-            while (cur < target) {
-                if (!DecodeAt(reinterpret_cast<const uint8_t*>(cur), std::min<size_t>(kMaxInstruction, end - cur), in, ops)) { okWalk = false; break; }
-                cur += in.length;
+// Fallback install when the exception directory (.pdata) is missing or obfuscated (nrf == 0): the
+// candidate at `rva` is decoded directly at its address; if it is a real `want` instruction, the trap
+// is placed. No RUNTIME_FUNCTION boundary is enforced (there is none to enforce against), but the
+// decode check still rejects encrypted/non-code bytes, so no trap lands on garbage. Used for packed
+// exes whose .pdata is not available in memory.
+static bool TryInstallTrapDecodeOnly(HMODULE mod, uint32_t rva,
+                                     uint8_t kind, ZydisMnemonic want,
+                                     size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(mod);
+    const uintptr_t target = reinterpret_cast<uintptr_t>(base) + rva;
+    const uintptr_t modBase = reinterpret_cast<uintptr_t>(mod);
+    // Walk forward from a safe probe point: decode at the target; also verify the bytes just before
+    // do not form a partial instruction (pattern may point at the 2nd byte of a 2-byte opcode).
+    ZydisDecodedInstruction in{}; ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+    if (!DecodeAt(reinterpret_cast<const uint8_t*>(target), kMaxInstruction, in, ops)) return false;
+    if (in.mnemonic != want) return false;
+    if (!InstallTrap(target, kind, in, ops, modBase)) return false;
+    if (kind == kTrapCpuid) ++nCpuid; else if (kind == kTrapXgetbv) ++nXgetbv;
+    else if (kind == kTrapTzcnt) ++nTz; else ++nLz;
+    return true;
+}
+
+// Forward declaration: DetectAndInstallAt is defined later in this file.
+static void DetectAndInstallAt(const uint8_t* b, size_t k, size_t secLen, DWORD pageRva, HMODULE mod,
+    const IMAGE_RUNTIME_FUNCTION_ENTRY* rf, size_t nrf,
+    size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept;
+
+// Scan a raw memory region (not a PE module) for native CPUID/XGETBV/TZCNT/LZCNT
+// instructions and install traps. Used for VMProtect stub regions that are not
+// covered by PE module scanning. The VM interpreter itself uses native CPUID
+// to query real CPU features - trapping those lets us spoof AVX2.
+static size_t ScanRawRegionForTraps(uintptr_t regionStart, uintptr_t regionEnd,
+                                    size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) {
+    nCpuid = nXgetbv = nTz = nLz = 0;
+    size_t scanned = 0;
+    const size_t maxPages = 512;  // cap at 512 pages (2 MiB)
+    const size_t regionSize = regionEnd - regionStart;
+    if (regionSize < 0x1000) return 0;
+    const size_t totalPages = regionSize / 0x1000;
+    const size_t pagesToScan = std::min<size_t>(totalPages, maxPages);
+
+    for (size_t pg = 0; pg < pagesToScan; ++pg) {
+        const uintptr_t pageAddr = regionStart + pg * 0x1000;
+        // Check memory region state before reading - uncommitted pages will crash
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi, sizeof(mbi))) continue;
+        if (mbi.State != MEM_COMMIT) continue;
+        // Skip pages that are not readable (PAGE_NOACCESS, PAGE_GUARD, etc.)
+        if (!(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE)) || (mbi.Protect & PAGE_GUARD)) continue;
+        const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+        // Check if page looks like code - wrap in SEH to catch any access violation
+        bool codeLike = false;
+        __try {
+            codeLike = LooksLikeCode(page, 0x1000);
+        } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            continue;
+        }
+        if (!codeLike) continue;
+
+        // Check if already scanned
+        AcquireSRWLockExclusive(&g_trapLock);
+        const bool done = g_scannedPages.count(pageAddr) != 0;
+        if (!done) g_scannedPages.insert(pageAddr);
+        ReleaseSRWLockExclusive(&g_trapLock);
+        if (done) continue;
+
+        // Scan this page using fast pattern search + decode-only install.
+        const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
+        size_t pgCpuid = 0, pgXgetbv = 0, pgTz = 0, pgLz = 0;
+        __try {
+            const uint8_t* p = page;
+            const size_t pageSz = 0x1000;
+            for (size_t k = 3; k + 1 < pageSz; ++k) {
+                if (p[k] == 0x0F && p[k + 1] == 0xA2)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
             }
-            if (!okWalk || cur != target) continue;                    // not an instruction boundary
-            if (!DecodeAt(reinterpret_cast<const uint8_t*>(target), std::min<size_t>(kMaxInstruction, end - target), in, ops)) continue;
-            if (in.mnemonic != want) continue;
-            if (InstallTrap(target, kind, in, ops, reinterpret_cast<uintptr_t>(base))) {
-                passDone = true;
-                if (kind == kTrapCpuid) ++nCpuid; else if (kind == kTrapXgetbv) ++nXgetbv;
-                else if (kind == kTrapTzcnt) ++nTz; else ++nLz;
+            for (size_t k = 3; k + 2 < pageSz; ++k) {
+                if (p[k] == 0x0F && p[k + 1] == 0x01 && p[k + 2] == 0xD0)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
             }
+            for (size_t k = 3; k + 2 < pageSz; ++k) {
+                if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBC)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            }
+            for (size_t k = 3; k + 2 < pageSz; ++k) {
+                if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBD)
+                    DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                      nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+            }
+        } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            continue;
+        }
+        nCpuid += pgCpuid;
+        nXgetbv += pgXgetbv;
+        nTz += pgTz;
+        nLz += pgLz;
+        ++scanned;
+    }
+    return scanned;
+}
+
+// Scan ALL committed MEM_PRIVATE regions in the process for native CPUID/XGETBV/TZCNT/LZCNT
+// and install traps. VMProtect decompresses its VM interpreter into VirtualAlloc regions that
+// are not near the entry point or the MEM_IMAGE image. This enumerates the entire process
+// address space and scans every committed private region that looks like code.
+static size_t ScanAllPrivateRegionsForTraps(size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) {
+    nCpuid = nXgetbv = nTz = nLz = 0;
+    size_t scanned = 0;
+    size_t regionsChecked = 0;
+    // Hard limit: scan at most 8192 pages (32 MiB of actual code) across all regions.
+    // This caps total scan time to a few seconds even on large address spaces.
+    const size_t maxTotalPages = 8192;
+    // Enumerate from low memory to high
+    for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
+            // Jump 4 GiB through unmapped space - VirtualQuery per 256 MiB still means
+            // ~500K calls for 128 TB = ~15s. 4 GiB jumps reduce to ~32K calls = ~1s.
+            cursor += 0x100000000ull;
+            continue;
+        }
+        if (mbi.State != MEM_COMMIT) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (cursor < 0x10000 || cursor > 0x7FFFFFFFFFF0000ull) break;
+            continue;
+        }
+        if (mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        // Only scan executable regions - VMProtect places its VM interpreter in RX/RWX memory.
+        // This dramatically reduces the scan scope vs scanning every readable private region.
+        const bool executable = (mbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE));
+        if (!executable) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+        // Cap each region and check global page limit
+        const size_t totalPages = (regionEnd - regionStart) / 0x1000;
+        const size_t remaining = maxTotalPages - scanned;
+        if (remaining == 0) break;
+        const size_t pagesToScan = std::min<size_t>(totalPages, std::min<size_t>(512, remaining));
+
+        for (size_t pg = 0; pg < pagesToScan; ++pg) {
+            const uintptr_t pageAddr = regionStart + pg * 0x1000;
+            // Re-check memory state - region may have been freed since VirtualQuery
+            MEMORY_BASIC_INFORMATION mbi2{};
+            if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi2, sizeof(mbi2))) continue;
+            if (mbi2.State != MEM_COMMIT) continue;
+            // Skip pages that are not readable or are guard pages
+            if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE)) || (mbi2.Protect & PAGE_GUARD)) continue;
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            // Check if page looks like code - wrap in SEH to catch any access violation
+            bool codeLike = false;
+            __try {
+                codeLike = LooksLikeCode(page, 0x1000);
+            } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                continue;
+            }
+            if (!codeLike) continue;
+
+            AcquireSRWLockExclusive(&g_trapLock);
+            const bool done = g_scannedPages.count(pageAddr) != 0;
+            if (!done) g_scannedPages.insert(pageAddr);
+            ReleaseSRWLockExclusive(&g_trapLock);
+            if (done) continue;
+
+            const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
+            size_t pgCpuid = 0, pgXgetbv = 0, pgTz = 0, pgLz = 0;
+            __try {
+                // Fast pattern search: use memchr to find 0x0F bytes, then check for
+                // CPUID (0F A2), XGETBV (0F 01 D0), TZCNT (F3 0F BC), LZCNT (F3 0F BD).
+                // Only call DetectAndInstallAt at actual pattern hits, not every byte.
+                const uint8_t* p = page;
+                const size_t pageSz = 0x1000;
+                // CPUID: 0F A2
+                for (size_t k = 3; k + 1 < pageSz; ++k) {
+                    if (p[k] == 0x0F && p[k + 1] == 0xA2) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
+                }
+                // XGETBV: 0F 01 D0
+                for (size_t k = 3; k + 2 < pageSz; ++k) {
+                    if (p[k] == 0x0F && p[k + 1] == 0x01 && p[k + 2] == 0xD0) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
+                }
+                // TZCNT: F3 0F BC
+                for (size_t k = 3; k + 2 < pageSz; ++k) {
+                    if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBC) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
+                }
+                // LZCNT: F3 0F BD
+                for (size_t k = 3; k + 2 < pageSz; ++k) {
+                    if (p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0xBD) {
+                        DetectAndInstallAt(p, k, pageSz, pageRva, reinterpret_cast<HMODULE>(regionStart),
+                                          nullptr, 0, pgCpuid, pgXgetbv, pgTz, pgLz);
+                    }
+                }
+            } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                // Page was freed/reprotected mid-scan - skip it
+                continue;
+            }
+            nCpuid += pgCpuid;
+            nXgetbv += pgXgetbv;
+            nTz += pgTz;
+            nLz += pgLz;
+            ++scanned;
+        }
+        cursor = regionEnd;
+        if (cursor > 0x7FFFFFFFFFF0000ull) break;
+        ++regionsChecked;
+        if (regionsChecked % 10 == 0)
+            Log("ALL private scan: %zu region(s), %zu page(s) scanned, cpuid=%zu xgetbv=%zu\r\n",
+                regionsChecked, scanned, nCpuid, nXgetbv);
+    }
+    return scanned;
+}
+
+// Scan executable memory for VMProtect's CPUID leaf 7 EBX constant and patch AVX2.
+// VMProtect virtualizes CPUID entirely - no native CPUID, no plain vendor strings.
+// The leaf 7 EBX constant has BMI1 (bit 3 = 0x8) and BMI2 (bit 8 = 0x100) set.
+// We search for 4-byte values with both BMI bits set and AVX2 (0x20) unset.
+// Strict filter to avoid false positives: require additional realistic bits
+// (bit 5 AVX2 must be 0, but bit 0 or other CPUID-typical bits should be 1).
+// Exclude our own DLL base and allocated stub regions.
+// Comprehensive VMProtect VM CPUID/XGETBV hypervisor layer.
+// VMProtect virtualizes CPUID: it loads hardcoded constants via "mov eax, <leaf>; mov reg, imm32".
+// We scan for ALL leaf handlers (0, 1, 7, 0x80000001, 0x80000007, 0xD) and patch every
+// constant-loading instruction to return consistent spoofed values matching SpoofCpuid().
+// Also patches XGETBV handlers to return XCR0 with AVX bits set.
+static size_t ScanAndPatchVmProtectCpuid(size_t& nPatched) noexcept {
+    nPatched = 0;
+    size_t regionsScanned = 0;
+
+    HMODULE selfMod = GetModuleHandleW(nullptr);
+    const uintptr_t selfBase = reinterpret_cast<uintptr_t>(selfMod);
+    const uintptr_t selfEnd = selfBase + 0x100000;
+
+    // Collect system DLL ranges to exclude from the scan.
+    // The hypervisor must only patch VMProtect-packed game code, NOT system
+    // libraries where "mov eax, <leaf>" appears in normal (non-VM) code.
+    // Patching system DLLs corrupts them and causes crashes.
+    struct ModRange { uintptr_t base, end; };
+    ModRange sysMods[16]{};
+    size_t sysModCount = 0;
+    const wchar_t* sysNames[] = { L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll",
+                                   L"api-ms-win-core-path-l1-1-0.dll", L"user32.dll",
+                                   L"gdi32.dll", L"comdlg32.dll", L"shell32.dll",
+                                   L"msvcrt.dll", L"vcruntime140.dll", L"vcruntime140_1.dll",
+                                   L"ucrtbase.dll", L"ucrtbase.dll", L"dbghelp.dll",
+                                   L"psapi.dll", L"winhttp.dll" };
+    for (const wchar_t* name : sysNames) {
+        HMODULE m = GetModuleHandleW(name);
+        if (m) {
+            uintptr_t b = reinterpret_cast<uintptr_t>(m);
+            sysMods[sysModCount].base = b;
+            sysMods[sysModCount].end = b + 0x200000;  // generous upper bound
+            ++sysModCount;
+        }
+    }
+    auto inSystemMod = [&](uintptr_t addr) noexcept -> bool {
+        for (size_t i = 0; i < sysModCount; ++i)
+            if (addr >= sysMods[i].base && addr < sysMods[i].end) return true;
+        return false;
+    };
+
+    // Compute the expected result for a given leaf/sub and return the patched value.
+    // reg: 0=EAX, 1=EBX, 2=ECX, 3=EDX. Returns true if the value should be patched.
+    auto computePatch = [](uint32_t leaf, uint32_t sub, int reg, uint32_t curVal, uint32_t& newVal) noexcept -> bool {
+        // Strict validity filter: only patch constants that look like real CPUID results.
+        // This avoids corrupting normal code where "mov eax, <leaf>" appears coincidentally.
+        newVal = curVal;
+
+        if (leaf == 0) {
+            // leaf 0: EAX = max leaf. EBX/ECX/EDX = vendor string - DO NOT PATCH
+            // Only patch EAX if it's a plausible max-leaf value (small number < 0x100)
+            if (reg == 0 && curVal < 7 && curVal < 0x100) newVal = 7;
+        } else if (leaf == 1) {
+            // leaf 1: ECX += FMA, MOVBE, XSAVE, OSXSAVE, AVX, F16C
+            // Only patch ECX if it has at least one plausible feature bit already set
+            // (real CPUID leaf 1 ECX always has some bits set)
+            if (reg == 2) {
+                const uint32_t plausibleBits = (1u << 0) | (1u << 2) | (1u << 9) | (1u << 13) |
+                                              (1u << 15) | (1u << 19) | (1u << 20) | (1u << 23) |
+                                              (1u << 24) | (1u << 25) | (1u << 30);
+                if (curVal & plausibleBits) {
+                    newVal |= (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+                }
+            }
+        } else if (leaf == 7 && sub == 0) {
+            int m[4]; __cpuid(m, 0);
+            if (static_cast<uint32_t>(m[0]) < 7) {
+                if (reg == 0 || reg == 1 || reg == 2 || reg == 3) newVal = 0;
+            } else {
+                if (reg == 1) {
+                    // Patch EBX for leaf 7: add BMI1, BMI2, AVX2; clear AVX-512.
+                    // Don't require pre-existing BMI bits - VMProtect may return
+                    // incomplete values. Just skip obviously random constants.
+                    bool plausible = (curVal != 0 && curVal != 0xFFFFFFFF &&
+                                      (curVal & 0xFFF) != 0xABAB && (curVal & 0xFFF00000) != 0xABAB0000);
+                    if (plausible) {
+                        newVal |= (1u << 3) | (1u << 8);
+                        if (g_spoofAvx2) newVal |= (1u << 5);
+                        newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+                    }
+                } else if (reg == 2) {
+                    // ECX: clear AVX-512 bits
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
+                    }
+                } else if (reg == 3) {
+                    // EDX: clear AVX-512 bits
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 2) | (1u << 3) | (1u << 8));
+                    }
+                }
+            }
+        } else if (leaf == 0x80000001u) {
+            // leaf 0x80000001: ECX += LZCNT
+            // Only patch if ECX has some plausible extended feature bits
+            if (reg == 2 && curVal != 0 && curVal != 0xFFFFFFFF) {
+                newVal |= (1u << 5);
+            }
+        } else if (leaf == 0x80000007u) {
+            // leaf 0x80000007: EBX - clear AVX-512 bits
+            if (reg == 1 && (curVal & 0x8) && (curVal & 0x100)) {
+                newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+            }
+        }
+        return newVal != curVal;
+    };
+
+    for (uintptr_t cursor = 0x10000; cursor < 0x7FFFFFFFFFF0000ull; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) {
+            cursor += 0x100000000ull;
+            continue;
+        }
+        if (mbi.State != MEM_COMMIT) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (cursor < 0x10000) break;
+            continue;
+        }
+        const bool executable = (mbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE));
+        if (!executable) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        if (cursor >= selfBase && cursor < selfEnd) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        if (cursor >= 0x180000 && cursor < 0x190000) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        // Skip system DLLs - patching them corrupts Windows internals
+        if (inSystemMod(reinterpret_cast<uintptr_t>(mbi.BaseAddress))) {
+            cursor = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            continue;
+        }
+        const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+        const size_t totalPages = (regionEnd - regionStart) / 0x1000;
+        const size_t pagesToScan = std::min<size_t>(totalPages, 256);
+
+        for (size_t pg = 0; pg < pagesToScan; ++pg) {
+            const uintptr_t pageAddr = regionStart + pg * 0x1000;
+            MEMORY_BASIC_INFORMATION mbi2{};
+            if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi2, sizeof(mbi2))) continue;
+            if (mbi2.State != MEM_COMMIT) continue;
+            if ((mbi2.Protect & PAGE_GUARD)) continue;
+            if (!(mbi2.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOMBINE))) continue;
+
+            uint8_t* page = reinterpret_cast<uint8_t*>(pageAddr);
+            __try {
+                // === CPUID leaf handler scan: "mov eax, <leaf>" (B8 imm32) ===
+                for (size_t k = 0; k + 5 <= 0x1000; ++k) {
+                    if (page[k] != 0xB8) continue;
+                    const uint32_t leaf = *reinterpret_cast<const uint32_t*>(page + k + 1);
+                    if (leaf != 0 && leaf != 1 && leaf != 7 &&
+                        leaf != 0x80000001u && leaf != 0x80000007u && leaf != 0xD) continue;
+
+                    const uint32_t sub = (leaf == 7) ? 0 : 0;
+                    const size_t searchEnd = (k + 5 + 64 < 0x1000) ? k + 5 + 64 : 0x1000;
+                    for (size_t s = k + 5; s + 5 <= searchEnd; ++s) {
+                        uint8_t mop = page[s];
+                        int reg = -1;
+                        if (mop == 0xBB) reg = 1;
+                        else if (mop == 0xB9) reg = 2;
+                        else if (mop == 0xBA) reg = 3;
+                        else if (mop == 0xB8) reg = 0;
+                        if (reg < 0) continue;
+
+                        uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                        uint32_t newVal = 0;
+                        if (computePatch(leaf, sub, reg, curVal, newVal)) {
+                            DWORD oldProt = 0;
+                            if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                                *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
+                                DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                {
+                                    AcquireSRWLockExclusive(&g_patchSitesLock);
+                                    g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                                    ReleaseSRWLockExclusive(&g_patchSitesLock);
+                                }
+                                Log("VMProtect CPUID hypervisor: leaf=0x%08X reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
+                                    leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
+                                ++nPatched;
+                            }
+                        }
+                    }
+                }
+
+                // === "cmp eax, <leaf>" dispatch pattern (0F F8 imm) ===
+                for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+                    if (page[k] != 0x0F || page[k + 1] != 0xF8) continue;
+                    const uint8_t leafByte = page[k + 2];
+                    uint32_t leaf = 0;
+                    if (leafByte == 0x00) leaf = 0;
+                    else if (leafByte == 0x01) leaf = 1;
+                    else if (leafByte == 0x07) leaf = 7;
+                    else continue;
+
+                    const uint32_t sub = 0;
+                    const size_t searchEnd = (k + 3 + 64 < 0x1000) ? k + 3 + 64 : 0x1000;
+                    for (size_t s = k + 3; s + 5 <= searchEnd; ++s) {
+                        uint8_t mop = page[s];
+                        int reg = -1;
+                        if (mop == 0xBB) reg = 1;
+                        else if (mop == 0xB9) reg = 2;
+                        else if (mop == 0xBA) reg = 3;
+                        else if (mop == 0xB8) reg = 0;
+                        if (reg < 0) continue;
+
+                        uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                        uint32_t newVal = 0;
+                        if (computePatch(leaf, sub, reg, curVal, newVal)) {
+                            DWORD oldProt = 0;
+                            if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                                *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
+                                DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                {
+                                    AcquireSRWLockExclusive(&g_patchSitesLock);
+                                    g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                                    ReleaseSRWLockExclusive(&g_patchSitesLock);
+                                }
+                                Log("VMProtect CPUID hypervisor: cmp eax,%d reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
+                                    leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
+                                ++nPatched;
+                            }
+                        }
+                    }
+                }
+
+                // === XGETBV handler scan (0F 01 D0 + B8 imm32) ===
+                for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+                    if (page[k] != 0x0F || page[k + 1] != 0x01 || page[k + 2] != 0xD0) continue;
+                    const size_t se = (k + 3 + 32 < 0x1000) ? k + 3 + 32 : 0x1000;
+                    for (size_t s = k + 3; s + 5 <= se; ++s) {
+                        if (page[s] != 0xB8) continue;
+                        const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                        if (!(val & 0x4) && (val & 0x3) == 0x3) {
+                            const uint32_t patched = val | 0x4;
+                            DWORD oldProt = 0;
+                            if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                                *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
+                                DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                                {
+                                    AcquireSRWLockExclusive(&g_patchSitesLock);
+                                    g_patchedSites.push_back({ pageAddr + s + 1, patched, 0xD0, 0 });
+                                    ReleaseSRWLockExclusive(&g_patchSitesLock);
+                                }
+                                Log("VMProtect XGETBV hypervisor: patched XCR0 0x%08X -> 0x%08X at %p\r\n",
+                                    val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
+                                ++nPatched;
+                            }
+                        }
+                    }
+                }
+            } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                continue;
+            }
+            ++regionsScanned;
+        }
+        cursor = regionEnd;
+        if (cursor > 0x7FFFFFFFFFF0000ull) break;
+    }
+    if (nPatched > 0)
+        Log("VMProtect hypervisor scan: %zu CPUID/XGETBV constant(s) patched across %zu region(s)\r\n", nPatched, regionsScanned);
+    else
+        Log("VMProtect hypervisor scan: no CPUID/XGETBV constants patched (%zu region(s) scanned)\r\n", regionsScanned);
+
+    return regionsScanned;
+}
+
+// Safe 4-byte read that tolerates access violations (VMProtect may change page protection
+// during re-encryption). Extracted as a separate function because __try cannot be used
+// in functions that contain C++ objects requiring destruction.
+static uint32_t SafeReadU32(uintptr_t addr) noexcept {
+    uint32_t val = 0;
+    __try {
+        val = *reinterpret_cast<const uint32_t*>(addr);
+    } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+                 GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
+                 GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return 0;
+    }
+    return val;
+}
+
+// Verify all tracked patched sites. VMProtect re-encrypts/restores the patched constants
+// when the VM re-enters. Read each tracked address; if the value differs from what we wrote,
+// re-patch it immediately. This is O(n) over patched sites (not a full memory scan), so it
+// runs at high frequency (every 100ms) to catch re-encryption before the game checks CPUID.
+static size_t VerifyAndRepatchSites() noexcept {
+    size_t repatched = 0;
+    // Snapshot the site list under lock, then check/re-patch without the lock
+    // (DirectVirtualProtect + write must not hold the lock during page protection calls).
+    std::vector<PatchSite> snapshot;
+    {
+        AcquireSRWLockShared(&g_patchSitesLock);
+        snapshot = g_patchedSites;
+        ReleaseSRWLockShared(&g_patchSitesLock);
+    }
+    for (const PatchSite& site : snapshot) {
+        const uint32_t curVal = SafeReadU32(site.addr);
+        // If read returned 0 (AV or unmapped), we still try to patch — DirectVirtualProtect
+        // will fix the protection and the write will succeed. If read returned a valid value
+        // that matches expected, skip. If read returned a valid value that differs, VMProtect
+        // restored the original — re-patch.
+        if (curVal == site.expected && curVal != 0) continue;  // still patched, nothing to do
+        // VMProtect restored the original value (or we couldn't read it). Re-patch it.
+        DWORD oldProt = 0;
+        if (!DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, PAGE_READWRITE, &oldProt)) continue;
+        *reinterpret_cast<uint32_t*>(site.addr) = site.expected;
+        DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, static_cast<DWORD>(oldProt), &oldProt);
+        ++repatched;
+    }
+    return repatched;
+}
+
+// Scan a single page for CPUID/XGETBV constants and patch them.
+// Same patterns as ScanAndPatchVmProtectCpuid but for one page at a time.
+// Used by the VM stub watchpoint VEH handler when the VM stub decrypts.
+static size_t ScanPageForCpuidConstants(uintptr_t pageAddr, size_t& nPatched) noexcept {
+    nPatched = 0;
+    uint8_t* page = reinterpret_cast<uint8_t*>(pageAddr);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(pageAddr), &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+
+    auto computePatchLocal = [](uint32_t leaf, uint32_t sub, int reg, uint32_t curVal, uint32_t& newVal) noexcept -> bool {
+        newVal = curVal;
+        if (leaf == 0) {
+            if (reg == 0 && curVal < 7 && curVal < 0x100) newVal = 7;
+        } else if (leaf == 1) {
+            if (reg == 2) {
+                const uint32_t plausibleBits = (1u << 0) | (1u << 2) | (1u << 9) | (1u << 13) |
+                                              (1u << 15) | (1u << 19) | (1u << 20) | (1u << 23) |
+                                              (1u << 24) | (1u << 25) | (1u << 30);
+                if (curVal & plausibleBits) {
+                    newVal |= (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+                }
+            }
+        } else if (leaf == 7 && sub == 0) {
+            int m[4]; __cpuid(m, 0);
+            if (static_cast<uint32_t>(m[0]) < 7) {
+                if (reg == 0 || reg == 1 || reg == 2 || reg == 3) newVal = 0;
+            } else {
+                if (reg == 1) {
+                    bool plausible = (curVal != 0 && curVal != 0xFFFFFFFF &&
+                                      (curVal & 0xFFF) != 0xABAB && (curVal & 0xFFF00000) != 0xABAB0000);
+                    if (plausible) {
+                        newVal |= (1u << 3) | (1u << 8);
+                        if (g_spoofAvx2) newVal |= (1u << 5);
+                        newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+                    }
+                } else if (reg == 2) {
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
+                    }
+                } else if (reg == 3) {
+                    if (curVal != 0 && curVal != 0xFFFFFFFF) {
+                        newVal &= ~((1u << 2) | (1u << 3) | (1u << 8));
+                    }
+                }
+            }
+        } else if (leaf == 0x80000001u) {
+            if (reg == 2 && curVal != 0 && curVal != 0xFFFFFFFF) {
+                newVal |= (1u << 5);
+            }
+        } else if (leaf == 0x80000007u) {
+            if (reg == 1 && (curVal & 0x8) && (curVal & 0x100)) {
+                newVal &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31));
+            }
+        }
+        return newVal != curVal;
+    };
+
+    __try {
+        // === CPUID leaf handler scan: "mov eax, <leaf>" (B8 imm32) ===
+        for (size_t k = 0; k + 5 <= 0x1000; ++k) {
+            if (page[k] != 0xB8) continue;
+            const uint32_t leaf = *reinterpret_cast<const uint32_t*>(page + k + 1);
+            if (leaf != 0 && leaf != 1 && leaf != 7 &&
+                leaf != 0x80000001u && leaf != 0x80000007u && leaf != 0xD) continue;
+
+            const uint32_t sub = (leaf == 7) ? 0 : 0;
+            const size_t searchEnd = (k + 5 + 64 < 0x1000) ? k + 5 + 64 : 0x1000;
+            for (size_t s = k + 5; s + 5 <= searchEnd; ++s) {
+                uint8_t mop = page[s];
+                int reg = -1;
+                if (mop == 0xBB) reg = 1;
+                else if (mop == 0xB9) reg = 2;
+                else if (mop == 0xBA) reg = 3;
+                else if (mop == 0xB8) reg = 0;
+                if (reg < 0) continue;
+
+                uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                uint32_t newVal = 0;
+                if (computePatchLocal(leaf, sub, reg, curVal, newVal)) {
+                    DWORD oldProt = 0;
+                    if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                        *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
+                        DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                        {
+                            AcquireSRWLockExclusive(&g_patchSitesLock);
+                            g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                            ReleaseSRWLockExclusive(&g_patchSitesLock);
+                        }
+                        Log("VM stub page scan: leaf=0x%08X reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
+                            leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
+                        ++nPatched;
+                    }
+                }
+            }
+        }
+
+        // === "cmp eax, <leaf>" dispatch pattern (0F F8 imm) ===
+        for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+            if (page[k] != 0x0F || page[k + 1] != 0xF8) continue;
+            const uint8_t leafByte = page[k + 2];
+            uint32_t leaf = 0;
+            if (leafByte == 0x00) leaf = 0;
+            else if (leafByte == 0x01) leaf = 1;
+            else if (leafByte == 0x07) leaf = 7;
+            else continue;
+
+            const uint32_t sub = 0;
+            const size_t searchEnd = (k + 3 + 64 < 0x1000) ? k + 3 + 64 : 0x1000;
+            for (size_t s = k + 3; s + 5 <= searchEnd; ++s) {
+                uint8_t mop = page[s];
+                int reg = -1;
+                if (mop == 0xBB) reg = 1;
+                else if (mop == 0xB9) reg = 2;
+                else if (mop == 0xBA) reg = 3;
+                else if (mop == 0xB8) reg = 0;
+                if (reg < 0) continue;
+
+                uint32_t curVal = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                uint32_t newVal = 0;
+                if (computePatchLocal(leaf, sub, reg, curVal, newVal)) {
+                    DWORD oldProt = 0;
+                    if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                        *reinterpret_cast<uint32_t*>(page + s + 1) = newVal;
+                        DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                        {
+                            AcquireSRWLockExclusive(&g_patchSitesLock);
+                            g_patchedSites.push_back({ pageAddr + s + 1, newVal, leaf, reg });
+                            ReleaseSRWLockExclusive(&g_patchSitesLock);
+                        }
+                        Log("VM stub page scan: cmp eax,%d reg=%d patched 0x%08X -> 0x%08X at %p\r\n",
+                            leaf, reg, curVal, newVal, reinterpret_cast<void*>(pageAddr + s + 1));
+                        ++nPatched;
+                    }
+                }
+            }
+        }
+
+        // === XGETBV handler scan (0F 01 D0 + B8 imm32) ===
+        for (size_t k = 0; k + 3 <= 0x1000; ++k) {
+            if (page[k] != 0x0F || page[k + 1] != 0x01 || page[k + 2] != 0xD0) continue;
+            const size_t se = (k + 3 + 32 < 0x1000) ? k + 3 + 32 : 0x1000;
+            for (size_t s = k + 3; s + 5 <= se; ++s) {
+                if (page[s] != 0xB8) continue;
+                const uint32_t val = *reinterpret_cast<const uint32_t*>(page + s + 1);
+                if (!(val & 0x4) && (val & 0x3) == 0x3) {
+                    const uint32_t patched = val | 0x4;
+                    DWORD oldProt = 0;
+                    if (DirectVirtualProtect(page + s + 1, 4, PAGE_READWRITE, &oldProt)) {
+                        *reinterpret_cast<uint32_t*>(page + s + 1) = patched;
+                        DirectVirtualProtect(page + s + 1, 4, static_cast<DWORD>(oldProt), &oldProt);
+                        {
+                            AcquireSRWLockExclusive(&g_patchSitesLock);
+                            g_patchedSites.push_back({ pageAddr + s + 1, patched, 0xD0, 0 });
+                            ReleaseSRWLockExclusive(&g_patchSitesLock);
+                        }
+                        Log("VM stub page scan: XGETBV patched XCR0 0x%08X -> 0x%08X at %p\r\n",
+                            val, patched, reinterpret_cast<void*>(pageAddr + s + 1));
+                        ++nPatched;
+                    }
+                }
+            }
+        }
+    } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_SINGLE_STEP) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return 0;
+    }
+    return 1;
+}
+
+// Select the VM stub (entry) region pages to watch with DR2/DR3 write watchpoints.
+// VMProtect's VM stub lives in a MEM_PRIVATE region at the exe entry point (e.g. 0x15DE26000).
+// It is encrypted when we scan it at entry time — the "mov reg, imm32" CPUID constants are
+// not visible. VMProtect decrypts the stub lazily via writes; a write watchpoint on the
+// stub region catches each decryption, and we scan+patch the page immediately.
+// We watch the first two pages of the entry region.
+static void SelectVmStubWatchPages() noexcept {
+    g_vmStubWatchPages[0] = 0;
+    g_vmStubWatchPages[1] = 0;
+    if (!g_watchEntry) return;
+    const uintptr_t entryPage = g_watchEntry & ~static_cast<uintptr_t>(0xFFF);
+    const uintptr_t regionEnd = ResolveRegionAround(entryPage);
+    g_vmStubWatchPages[0] = entryPage;
+    if (entryPage + 0x1000 < regionEnd)
+        g_vmStubWatchPages[1] = entryPage + 0x1000;
+    if (g_vmStubWatchPages[0] || g_vmStubWatchPages[1])
+        Log("VM stub watch: selected entry region pages %p and %p for DR2/DR3 write watchpoints\r\n",
+            reinterpret_cast<void*>(g_vmStubWatchPages[0]),
+            reinterpret_cast<void*>(g_vmStubWatchPages[1]));
+}
+
+// Arm DR2/DR3 as write watchpoints on the selected VM stub pages, on every thread.
+// DR0 (entry execute) is NOT armed here — the entry has already executed.
+// Called after the entry scan, replacing the game-image watchpoints.
+static void ArmVmStubWatchpoints() noexcept {
+    if (!g_vmStubWatchPages[0] && !g_vmStubWatchPages[1]) return;
+    uint32_t dr7 = 0;  // no DR0
+    if (g_vmStubWatchPages[0]) dr7 |= 0x60010u;  // DR2: L2 + RW2=11 (memory write)
+    if (g_vmStubWatchPages[1]) dr7 |= 0x180040u; // DR3: L3 + RW3=11 (memory write)
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_ALL;
+            DWORD prevSuspend = 0;
+            if (!GetThreadContext(th, &c)) {
+                prevSuspend = SuspendThread(th);
+                if (prevSuspend == static_cast<DWORD>(-1)) { CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { ResumeThread(th); CloseHandle(th); continue; }
+            }
+            c.Dr0 = 0;
+            c.Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]);
+            c.Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]);
+            c.Dr7 = dr7;
+            if (prevSuspend != 0) ResumeThread(th);
+            SetThreadContext(th, &c);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    InterlockedExchange(&g_vmStubWatchArmed, 1);
+    Log("VM stub watchpoints armed (DR2=%p DR3=%p)\r\n",
+        reinterpret_cast<void*>(g_vmStubWatchPages[0]),
+        reinterpret_cast<void*>(g_vmStubWatchPages[1]));
+}
+
+// Disarm VM stub watchpoints on all threads.
+static void DisarmVmStubWatchpoints() noexcept {
+    if (!InterlockedCompareExchange(&g_vmStubWatchArmed, 0, 1)) return;
+    uint32_t dr7Clear = ~(0x60010u | 0x180040u);  // clear DR2/DR3 bits
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_ALL;
+            DWORD prevSuspend = 0;
+            if (!GetThreadContext(th, &c)) {
+                prevSuspend = SuspendThread(th);
+                if (prevSuspend == static_cast<DWORD>(-1)) { CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { ResumeThread(th); CloseHandle(th); continue; }
+            }
+            c.Dr2 = 0;
+            c.Dr3 = 0;
+            c.Dr7 &= dr7Clear;
+            if (prevSuspend != 0) ResumeThread(th);
+            SetThreadContext(th, &c);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+}
+// Byte-pattern detection at b[k] (same patterns as the original whole-module scan). `secLen` bounds the
+// lookahead reads, so a pattern straddling the end of the scanned page is still recognised when the rest
+// of the section is (or becomes) decrypted; bytes beyond it are never read.
+static void DetectAndInstallAt(const uint8_t* b, size_t k, size_t secLen, DWORD pageRva, HMODULE mod,
+                               const RUNTIME_FUNCTION* rf, size_t nrf,
+                               size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+    if (b[k] != 0x0F) return;
+    const uint8_t o = (k + 1 < secLen) ? b[k + 1] : 0;
+    size_t start = static_cast<size_t>(-1); size_t start2 = static_cast<size_t>(-1); uint8_t kind; ZydisMnemonic want;
+    if (o == 0xA2) { start = k; kind = kTrapCpuid; want = ZYDIS_MNEMONIC_CPUID; }
+    else if (o == 0x01 && k + 2 < secLen && b[k + 2] == 0xD0) { start = k; kind = kTrapXgetbv; want = ZYDIS_MNEMONIC_XGETBV; }
+    else if (o == 0xBC || o == 0xBD) {
+        if (b[k - 1] == 0xF3 && b[k - 2] == 0x66) start2 = k - 2;     // 66 F3 0F BC/BD (16-bit form, MSVC order)
+        if (b[k - 1] == 0xF3) start = k - 1;
+        else if ((b[k - 1] & 0xF0) == 0x40 && b[k - 2] == 0xF3) start = k - 2;
+        else if (b[k - 1] == 0x66 && b[k - 2] == 0xF3) start = k - 2;
+        else return;
+        kind = (o == 0xBC) ? kTrapTzcnt : kTrapLzcnt;
+        want = (o == 0xBC) ? ZYDIS_MNEMONIC_TZCNT : ZYDIS_MNEMONIC_LZCNT;
+    } else return;
+
+    bool passDone = false;
+    for (int pass = 0; pass < 2 && !passDone; ++pass) {
+        const size_t st = pass ? start2 : start;
+        if (st == static_cast<size_t>(-1) || (pass && start == st)) continue;
+        const DWORD rva = pageRva + static_cast<uint32_t>(st);
+        if (nrf > 0) {
+            if (TryInstallTrapAt(mod, rf, nrf, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+            else {
+                // TryInstallTrapAt requires the pattern to be at an instruction boundary within
+                // a RUNTIME_FUNCTION. Many 0F A2 patterns are false positives (bytes inside other
+                // instructions). Fallback: if Zydis decodes the bytes at rva as the target
+                // instruction, install the trap regardless of RUNTIME_FUNCTION bounds.
+                if (TryInstallTrapDecodeOnly(mod, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+                else if (kind == kTrapCpuid) Log("DetectAndInstallAt: CPUID pattern at RVA 0x%lX - both TryInstallTrapAt and DecodeOnly failed (nrf=%zu)\r\n", static_cast<unsigned long>(rva), nrf);
+            }
+        } else {
+            // No exception directory (.pdata missing/obfuscated): install via decode-only verification.
+            if (TryInstallTrapDecodeOnly(mod, rva, kind, want, nCpuid, nXgetbv, nTz, nLz)) passDone = true;
+            else if (kind == kTrapCpuid) Log("DetectAndInstallAt: CPUID pattern at RVA 0x%lX but TryInstallTrapDecodeOnly failed\r\n", static_cast<unsigned long>(rva));
+        }
+    }
+}
+
+// Trap-scan one page: pattern starts are strictly inside the page; the lookahead may reach into the
+// following page (always mapped memory), but encrypted bytes cannot pass the decode walk in
+// TryInstallTrapAt, so no trap is ever placed on undecrypted code.
+static void ScanPageForTraps(HMODULE mod, const RUNTIME_FUNCTION* rf, size_t nrf,
+                             DWORD pageRva, const uint8_t* b, size_t pageLen, size_t secLen) noexcept {
+    size_t nCpuid = 0, nXgetbv = 0, nTz = 0, nLz = 0;
+    for (size_t k = 3; k < pageLen; ++k)
+        DetectAndInstallAt(b, k, secLen, pageRva + static_cast<uint32_t>(k), mod, rf, nrf, nCpuid, nXgetbv, nTz, nLz);
+    if (nCpuid + nXgetbv + nTz + nLz > 0)
+        Log("trap scan page RVA 0x%lX: cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+            static_cast<unsigned long>(pageRva), nCpuid, nXgetbv, nTz, nLz);
+}
+
+// Resolve the end of a module's mapped image WITHOUT trusting PE headers (defined below; forward
+// declaration so ScanPagesForTraps can use it before its definition appears).
+static uintptr_t ResolveImageRange(uintptr_t base) noexcept;
+
+// Walk the executable sections of `mod` page by page and trap-scan every page that has not been scanned
+// yet. With requireDecrypted=false every page is scanned (normal, non-packed modules - the original
+// whole-module behaviour). With requireDecrypted=true only pages that look like decrypted code are
+// scanned: packed/encrypted images (Denuvo and friends) decrypt lazily, page by page, as the game
+// executes them, so a page is trap-scanned the moment it looks like real code - before the game can
+// execute the CPUID/XGETBV/TZCNT/LZCNT instructions in it. Returns the number of pages scanned this call.
+static size_t ScanPagesForTraps(HMODULE mod, bool requireDecrypted, size_t maxPages,
+                                size_t& nCpuid, size_t& nXgetbv, size_t& nTz, size_t& nLz) noexcept {
+    nCpuid = nXgetbv = nTz = nLz = 0;
+    size_t scanned = 0;
+    __try {
+        auto* base = reinterpret_cast<const uint8_t*>(mod);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
+        // PE headers may be OBFUSCATED in packed/encrypted exes (the packer stub overwrites them in
+        // memory after the loader maps the image). Do NOT bail out on a bad signature - fall back to
+        // the whole mapped image range via VirtualQuery (ResolveImageRange), decode-only mode.
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
+            auto* ntRaw = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (ntRaw->Signature == IMAGE_NT_SIGNATURE && ntRaw->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+                nt = ntRaw;
+            }
+        }
+        const RUNTIME_FUNCTION* rf = nullptr;
+        size_t nrf = 0;
+        if (nt) {
+            const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+            // The exception directory (.pdata) may be missing or obfuscated in packed/encrypted exes.
+            // Do NOT bail out: with nrf == 0 the decode-only install path still traps CPUID/XGETBV/
+            // TZCNT/LZCNT by pattern + decode, so the spoof can still activate.
+            if (dd.VirtualAddress && dd.Size) {
+                rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
+                nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
+                if (nrf == 0) { rf = nullptr; }
+            }
+        }
+        if (!rf) {
+            // .pdata unavailable: decode-only mode. Log once per module scan so it is not silent.
+            static volatile LONG logged = 0;
+            if (InterlockedIncrement(&logged) == 1)
+                Log("module scan: no exception directory (.pdata); using decode-only trap install\r\n");
+        }
+        // Collect the executable ranges to scan. Packed/encrypted exes may carry an OBFUSCATED section
+        // table in memory (no section carries IMAGE_SCN_MEM_EXECUTE) - in that case fall back to the
+        // whole image range (base .. imageEnd); LooksLikeCode gates which pages actually get
+        // trap-scanned, so encrypted/non-code pages are skipped safely.
+        // NOTE: __try forbids C++ objects with destructors (e.g. std::vector) anywhere in this
+        // function, so use a fixed raw array (max 96 sections) instead of std::vector.
+        struct Range { DWORD rva; size_t size; };
+        Range ranges[96];
+        size_t nRanges = 0;
+        if (nt) {
+            auto* sec = IMAGE_FIRST_SECTION(nt);
+            for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+                if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+                if (nRanges < 96) ranges[nRanges].rva = sec[si].VirtualAddress;
+                if (nRanges < 96) ranges[nRanges].size = sec[si].Misc.VirtualSize;
+                if (nRanges < 96) ++nRanges;
+            }
+        }
+        if (nRanges == 0) {
+            // Obfuscated section table (or headers): scan the whole mapped image, page by page.
+            const uintptr_t imageEnd = ResolveImageRange(baseAddr);
+            ranges[0].rva = 0;
+            ranges[0].size = static_cast<size_t>(imageEnd - baseAddr);
+            nRanges = 1;
+        }
+        for (size_t ri = 0; ri < nRanges; ++ri) {
+            const Range& r = ranges[ri];
+            if (r.size < 0x1000) continue;
+            const uint8_t* b = base + r.rva;
+            for (size_t off = 0; off < r.size && scanned < maxPages; off += 0x1000) {
+                const size_t pageLen = std::min<size_t>(0x1000, r.size - off);
+                const uint8_t* page = b + off;
+                const uintptr_t pageAddr = reinterpret_cast<uintptr_t>(page);
+                if (requireDecrypted && !LooksLikeCode(page, pageLen)) continue;   // still encrypted: re-check next pass
+                // Mark scanned ONLY after the decrypted check passes: a page that is still encrypted at
+                // this pass must NOT be marked, otherwise it is never re-scanned after it decrypts.
+                AcquireSRWLockExclusive(&g_trapLock);
+                const bool done = g_scannedPages.count(pageAddr) != 0;
+                if (!done) g_scannedPages.insert(pageAddr);
+                ReleaseSRWLockExclusive(&g_trapLock);
+                if (done) continue;
+                ScanPageForTraps(mod, rf, nrf, r.rva + static_cast<uint32_t>(off), page, pageLen, r.size - off);
+                // Patch CPUID/XGETBV constants on this decrypted page.
+                // VMProtect's VM interpreter returns CPUID results via "mov reg, imm32"
+                // constants. These pages are encrypted until decrypted; now they're
+                // decrypted, patch the constants immediately.
+                size_t pageCpuidPatched = 0;
+                ScanPageForCpuidConstants(pageAddr, pageCpuidPatched);
+                if (pageCpuidPatched > 0)
+                    Log("ScanPagesForTraps: %zu CPUID constant(s) patched on page %p\r\n",
+                        pageCpuidPatched, reinterpret_cast<void*>(pageAddr));
+                ++scanned;
             }
         }
     }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return scanned; }
+    return scanned;
+}
+
+// Incremental scan for packed/encrypted modules: scan the executable pages that are (or look) decrypted
+// but have not been trap-scanned yet.
+static size_t ScanDecryptedPages(HMODULE mod, size_t maxPages) noexcept {
+    size_t nCpuid, nXgetbv, nTz, nLz;
+    return ScanPagesForTraps(mod, true, maxPages, nCpuid, nXgetbv, nTz, nLz);
+}
+
+// Find the real entry point via the PEB's LDR module list. The loader sets each module's
+// LDR_DATA_TABLE_ENTRY.EntryPoint from the ORIGINAL on-disk PE header during process initialization,
+// BEFORE any packer stub has a chance to obfuscate the in-memory PE headers. So this field holds the
+// correct entry point even when the in-memory nt->OptionalHeader.AddressOfEntryPoint is garbage.
+// This is the most reliable source for packed/encrypted exes (Denuvo-style) with obfuscated headers.
+static uintptr_t FindEntryViaPEB() {
+    __try {
+        uintptr_t peb = 0;
+        // Primary: NtQueryInformationProcess(ProcessBasicInformation=0) -> PROCESS_BASIC_INFORMATION.
+        // The first field is PebBaseAddress (PVOID). This is more reliable than __readgsqword.
+        {
+            auto* ntdll = GetModuleHandleW(L"ntdll.dll");
+            if (ntdll) {
+                typedef LONG (NTAPI* NtQIP_t)(HANDLE, DWORD, PVOID, ULONG, PULONG);
+                auto NtQIP = reinterpret_cast<NtQIP_t>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
+                if (NtQIP) {
+                    struct PBI { PVOID PebBaseAddress; } pbi{};
+                    ULONG ret{};
+                    if (NtQIP(GetCurrentProcess(), 0, &pbi, sizeof(pbi), &ret) == 0)
+                        peb = reinterpret_cast<uintptr_t>(pbi.PebBaseAddress);
+                }
+            }
+        }
+        // Fallback: gs:[0x60] on x64 Windows.
+        if (!peb) peb = static_cast<uintptr_t>(__readgsqword(0x60));
+        if (!peb) { Log("PEB read: no PEB address (NtQIP and gs both failed)\r\n"); return 0; }
+        // PEB.Ldr is at offset 0x18 on x64 (offset 0x10 is ImageBaseAddress).
+        const uintptr_t ldr = peb + 0x18;
+        const uintptr_t ldrVal = *reinterpret_cast<const uintptr_t*>(ldr);
+        if (!ldrVal) { Log("PEB read: PEB.Ldr=0 (peb=%p)\r\n", reinterpret_cast<void*>(peb)); return 0; }
+
+        // Use InLoadOrderModuleList (offset 0x10 in PEB_LDR_DATA). The first entry is always the
+        // main executable. Walk up to 16 entries; for each, log DllBase + EntryPoint and return
+        // the first non-zero EntryPoint whose DllBase is in the executable address range
+        // (low address, < 0x7FF00000000 — DLLs load high).
+        const uintptr_t listFlink = *reinterpret_cast<const uintptr_t*>(ldrVal + 0x10);
+        if (!listFlink) { Log("PEB read: InLoadOrderModuleList.Flink=0 (ldr=%p)\r\n", reinterpret_cast<void*>(ldrVal)); return 0; }
+
+        // LDR_DATA_TABLE_ENTRY layout (x64):
+        //   +0x00 InLoadOrderLinks     (LIST_ENTRY: Flink at +0x00, Blink at +0x08)
+        //   +0x10 InMemoryOrderLinks
+        //   +0x20 InInitializationOrderLinks
+        //   +0x30 DllBase
+        //   +0x38 EntryPoint
+        //   +0x40 SizeOfImage
+        // listFlink points to the Flink of the first entry's InLoadOrderLinks.
+        // InLoadOrderLinks is at offset 0x00, so firstEntry = listFlink - 0x00 = listFlink.
+        // Wait — listFlink is the VALUE of the Flink field, which is the address of the NEXT
+        // entry's Flink. The first entry's Flink is at ldrVal+0x10 itself.
+        // So firstEntry = listFlink - 0x00 (Flink is at offset 0x00 of LDR_DATA_TABLE_ENTRY).
+
+        uintptr_t entry = listFlink;
+        for (int i = 0; i < 16; i++) {
+            const uintptr_t dllBase = *reinterpret_cast<const uintptr_t*>(entry + 0x30);
+            const uintptr_t ep = *reinterpret_cast<const uintptr_t*>(entry + 0x38);
+            Log("PEB read: [%d] dllBase=%p entryPoint=%p\r\n", i,
+                reinterpret_cast<void*>(dllBase), reinterpret_cast<void*>(ep));
+            // Main executables load at low addresses (< 0x7FF00000000). DLLs load at high addresses.
+            if (ep && dllBase && dllBase < 0x7FF00000000ull) {
+                Log("PEB read: entry=%p (peb=%p ldr=%p listFlink=%p entry=%p)\r\n",
+                    reinterpret_cast<void*>(ep), reinterpret_cast<void*>(peb), reinterpret_cast<void*>(ldrVal),
+                    reinterpret_cast<void*>(listFlink), reinterpret_cast<void*>(entry));
+                return ep;
+            }
+            // Move to next entry: Flink is at entry+0x00, points to next entry's InLoadOrderLinks.Flink.
+            const uintptr_t nextFlink = *reinterpret_cast<const uintptr_t*>(entry + 0x00);
+            if (!nextFlink || nextFlink == listFlink) break;  // back to head = end of list
+            entry = nextFlink;
+        }
+        Log("PEB read: no valid EntryPoint found in InLoadOrderModuleList\r\n");
+        return 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("PEB read: SEH exception caught (code=0x%08lX)\r\n", GetExceptionCode());
+        return 0;
+    }
+}
+
+// Resolve the end of a module's mapped image WITHOUT trusting PE headers: walk committed MEM_IMAGE
+// regions via VirtualQuery. Packed/encrypted exes (Denuvo-style) carry OBFUSCATED PE headers AND
+// section tables in memory - the packer's stub overwrites them after the loader mapped the image - so
+// no PE field (SizeOfImage, section flags, .pdata) can be trusted. VirtualQuery reflects the actual
+// memory layout the loader created, so it is reliable regardless of header obfuscation.
+static uintptr_t ResolveImageRange(uintptr_t base) noexcept {
+    uintptr_t end = base;
+    uintptr_t cursor = base;
+    for (;;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) break;
+        if (mbi.Type != MEM_IMAGE) break;                     // left the image region
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd > end) end = regionEnd;
+        if (mbi.State != MEM_COMMIT) { cursor = regionEnd; continue; }  // skip free/reserved gaps
+        cursor = regionEnd;
+        if (cursor - base > (16ull << 20)) break;            // safety cap: 16 MiB
+    }
+    return end;
+}
+
+// Resolve the full extent of the committed memory region containing `addr`, regardless of type
+// (MEM_IMAGE, MEM_PRIVATE, MEM_MAPPED). Packed exes may map the real entry stub + decrypted code
+// in a non-MEM_IMAGE region that ResolveImageRange cannot see. Walks VirtualQuery from addr both
+// forward and backward to find the boundaries of the contiguous committed region.
+static uintptr_t ResolveRegionAround(uintptr_t addr) noexcept {
+    // Forward: find the end of the region containing addr.
+    uintptr_t fwdEnd = addr + 0x1000;
+    uintptr_t cursor = addr & ~static_cast<uintptr_t>(0xFFF);
+    for (;;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) break;
+        if (mbi.State != MEM_COMMIT) break;
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd > fwdEnd) fwdEnd = regionEnd;
+        if (regionEnd > cursor) cursor = regionEnd;
+        else break;
+        if (cursor - addr > (64ull << 20)) break;            // safety cap: 64 MiB
+    }
+    // Backward: find the start of the region containing addr.
+    uintptr_t bwdStart = addr & ~static_cast<uintptr_t>(0xFFF);
+    cursor = bwdStart;
+    for (;;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi))) break;
+        if (mbi.State != MEM_COMMIT) break;
+        const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (regionStart < bwdStart) bwdStart = regionStart;
+        if (regionStart < cursor) cursor = regionStart;
+        else break;
+        if (addr - cursor > (64ull << 20)) break;            // safety cap: 64 MiB
+    }
+    return fwdEnd;   // return the end; the start is not needed for watchpoint ranges
+}
+
+// End of the image + the first page boundary after the entry page: the DR2/DR3 write watchpoints start
+// there and advance as the decryption stub writes .text pages.
+//
+// Entry resolution order:
+//   1. PEB LDR module list (FindEntryViaPEB) - the loader's own record of the entry point, set from
+//      the original on-disk PE header BEFORE the packer obfuscates the in-memory headers. This is the
+//      most reliable source for packed exes with obfuscated headers.
+//   2. PE header AddressOfEntryPoint (if the headers look valid);
+//   3. Scan the first 64 pages of the image for code - the entry stub is already decrypted (it is
+//      what loads the process), so the first code-looking page is the entry page.
+//   4. Fallback to the module base (DR0 simply never fires, write-watchpoints carry the load).
+static bool EntryWatchRange(uintptr_t& watchAddr, uintptr_t& watchEnd, uintptr_t& entryOut) noexcept {
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) { Log("entry watch range: GetModuleHandleW(nullptr) failed\r\n"); return false; }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+    uintptr_t entry = 0;
+    // 1. PEB LDR module list - most reliable for packed/obfuscated exes.
+    const uintptr_t pebEp = FindEntryViaPEB();
+    if (pebEp) {
+        Log("entry watch range: entry found via PEB LDR list at %p\r\n", reinterpret_cast<void*>(pebEp));
+        entry = pebEp;
+    }
+    // 2. PE header (only if PEB gave nothing).
+    if (!entry) {
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
+            auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+                const uintptr_t ep = nt->OptionalHeader.AddressOfEntryPoint;
+                if (ep) entry = base + ep;
+            }
+        }
+    }
+    const uintptr_t end = ResolveImageRange(base);
+    if (end <= base) { Log("entry watch range: no image region (base=%p)\r\n", reinterpret_cast<void*>(base)); return false; }
+    // 3. PEB and PE header both failed: scan the first 64 pages for code.
+    if (!entry) {
+        for (size_t pg = 0; pg < 64; ++pg) {
+            const uintptr_t pageAddr = base + pg * 0x1000;
+            if (pageAddr >= end) break;
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            if (LooksLikeCode(page, 0x1000)) {
+                entry = pageAddr;
+                Log("entry watch range: PE header obfuscated; scan found entry page at %p\r\n",
+                    reinterpret_cast<void*>(entry));
+                break;
+            }
+        }
+    }
+    // 4. Fallback: module base.
+    if (!entry) entry = base;
+    entryOut = entry;
+    watchEnd = end;
+    // The entry may live in a separate MEM_PRIVATE/MEM_MAPPED region (packed exe maps the entry
+    // stub outside the MEM_IMAGE image). The decryption stub writes decrypted .text pages into
+    // the MEM_IMAGE region, so the DR2/DR3 write watchpoints must cover the MEM_IMAGE range,
+    // NOT the entry region. If entry is outside the image, keep watchEnd = imageEnd and set
+    // watchAddr to the first image page (base + 0x1000, skipping the PE header page).
+    if (entry >= end || entry < base) {
+        const uintptr_t entryRegionEnd = ResolveRegionAround(entry);
+        Log("entry watch range: entry outside image; entry region=%p..%p (watchpoints cover image region)\r\n",
+            reinterpret_cast<void*>(entry & ~static_cast<uintptr_t>(0xFFF)),
+            reinterpret_cast<void*>(entryRegionEnd));
+    }
+    watchAddr = (entry & ~static_cast<uintptr_t>(0xFFF)) + 0x1000;
+    if (watchAddr >= watchEnd || !watchAddr)
+        watchAddr = base + 0x1000;  // cover MEM_IMAGE region where decryption writes .text
+    if (watchAddr >= watchEnd) watchAddr = 0;
+    Log("entry watch range: base=%p entry=%p imageEnd=%p watch=%p watchEnd=%p\r\n",
+        reinterpret_cast<void*>(base), reinterpret_cast<void*>(entry),
+        reinterpret_cast<void*>(end), watchAddr ? reinterpret_cast<void*>(watchAddr) : nullptr,
+        reinterpret_cast<void*>(watchEnd));
+    return true;
+}
+
+// Arm hardware debug watchpoints on EVERY thread of the process:
+//   DR0 = exe entry, execute breakpoint (L0+g0)           - fires on the very first instruction;
+//   DR2 = .text page N,   write watchpoint (L2+RW2=W)     - trailing page of the decryption window;
+//   DR3 = .text page N+1, write watchpoint (L3+RW3=W)     - leading page of the decryption window.
+// Hardware debug registers need no memory modification, so this is safe on still-encrypted code. The
+// window is what kills the decryption race: the stub writes .text pages sequentially, and each write to
+// the watched page fires EXCEPTION_SINGLE_STEP, so the page is trap-scanned while it is being decrypted
+// - long before the game can jump into it (the polling scan alone loses this race: a chunk decrypts
+// faster than the worker polls). Arming every thread (instead of matching RIP == entry) removes any
+// dependence on identifying the main thread. Every step is logged so a failed arm is never silent.
+static void InstallEntryWatchpoints() noexcept {
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return;
+    uintptr_t watchAddr = 0, watchEnd = 0, entry = 0;
+    // EntryWatchRange resolves the entry (PE header if valid, else base) and the image range via
+    // VirtualQuery - neither depends on the (possibly obfuscated) PE headers.
+    if (!EntryWatchRange(watchAddr, watchEnd, entry)) { Log("entry watchpoint arm: no image range\r\n"); return; }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+
+    // PASS 1: find the REAL entry point from the suspended main thread's RIP.
+    // The PE header is obfuscated, so entry=base is just a fallback. The real entry is the RIP of the
+    // thread that is suspended at the exe's entry point (the main thread, created with CREATE_SUSPENDED
+    // and not yet resumed when Initialize runs). If found, DR0 goes there instead of base.
+    uintptr_t realEntry = 0;
+    int threadsSeen = 0, exeRipThreads = 0;
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+                    ++threadsSeen;
+                    HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                           THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                    if (!th) { Log("entry watchpoint diag: tid=%lu OpenThread failed (err %lu)\r\n", te.th32ThreadID, GetLastError()); continue; }
+                    CONTEXT c{};
+                    c.ContextFlags = CONTEXT_ALL;
+                    DWORD prevSuspend = 0;
+                    if (!GetThreadContext(th, &c)) {
+                        prevSuspend = SuspendThread(th);
+                        if (prevSuspend == static_cast<DWORD>(-1) || !GetThreadContext(th, &c)) {
+                            if (prevSuspend != 0) ResumeThread(th);
+                            CloseHandle(th);
+                            Log("entry watchpoint diag: tid=%lu GetThreadContext failed\r\n", te.th32ThreadID);
+                            continue;
+                        }
+                    }
+                    CloseHandle(th);
+                    Log("entry watchpoint diag: tid=%lu rip=%p\r\n", te.th32ThreadID, reinterpret_cast<void*>(c.Rip));
+                    if (c.Rip >= base && c.Rip < watchEnd) {
+                        realEntry = static_cast<uintptr_t>(c.Rip);
+                        ++exeRipThreads;
+                    }
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+        }
+    }
+    Log("entry watchpoint diag: %d thread(s), %d with exe RIP, realEntry=%p\r\n",
+        threadsSeen, exeRipThreads, realEntry ? reinterpret_cast<void*>(realEntry) : nullptr);
+    // If a suspended thread has RIP inside the exe image, use it as the precise entry. Otherwise
+    // EntryWatchRange already resolved a best-effort entry (PE header or page-scan fallback).
+    if (realEntry) entry = realEntry;
+
+    // Use the watchAddr computed by EntryWatchRange. Do NOT recompute it here: EntryWatchRange
+    // already handles the case where entry is outside the MEM_IMAGE region (packed exe maps the
+    // entry stub separately) and sets watchAddr to base+0x1000 to cover the MEM_IMAGE region
+    // where the decryption stub actually writes decrypted .text pages. Recomputing from entry
+    // would put watchAddr in the entry region (outside watchEnd) and zero it out.
+    const uintptr_t p1 = watchAddr;                                   // trailing page (window start)
+    const uintptr_t p2 = (p1 && p1 + 0x1000 < watchEnd) ? p1 + 0x1000 : 0;   // leading page
+    uint32_t dr7 = 0x1u;                                               // DR0: L0 (execute at entry)
+    if (p1) dr7 |= 0x60010u;                                          // DR2: L2 + RW2=11 (memory write)
+    if (p2) dr7 |= 0x180040u;                                         // DR3: L3 + RW3=11 (memory write)
+
+    // PASS 2: arm all threads with DR0=entry, DR2/DR3=window.
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) { Log("entry watchpoint arm: thread snapshot failed (err %lu)\r\n", GetLastError()); return; }
+    int armedThreads = 0, seen = 0;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            // Arm EVERY thread - INCLUDING self (the main thread running this code): DR0 must be set on
+            // the thread that later reaches the exe entry, or the entry never gets caught. The original
+            // code skipped self, which is why the breakpoint never armed.
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            ++seen;
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) { const DWORD e = GetLastError(); Log("entry watchpoint arm: OpenThread(%lu) failed (err %lu)\r\n", te.th32ThreadID, e); continue; }
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_ALL;
+            DWORD prevSuspend = 0;
+            if (!GetThreadContext(th, &c)) {                         // running threads need a suspend first
+                prevSuspend = SuspendThread(th);
+                if (prevSuspend == static_cast<DWORD>(-1)) { const DWORD e = GetLastError(); Log("entry watchpoint arm: SuspendThread(%lu) failed (err %lu)\r\n", te.th32ThreadID, e); CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { const DWORD e = GetLastError(); Log("entry watchpoint arm: GetThreadContext(%lu) failed (err %lu)\r\n", te.th32ThreadID, e); ResumeThread(th); CloseHandle(th); continue; }
+            }
+            c.Dr0 = static_cast<DWORD64>(entry);
+            c.Dr2 = static_cast<DWORD64>(p1);
+            c.Dr3 = static_cast<DWORD64>(p2);
+            c.Dr7 = dr7;
+            const bool ok = SetThreadContext(th, &c) != FALSE;
+            if (prevSuspend != 0) ResumeThread(th);                  // restore the original suspend count
+            CloseHandle(th);
+            if (ok) { ++armedThreads; Log("entry watchpoint arm: tid=%lu rip=%p armed\r\n", te.th32ThreadID, reinterpret_cast<void*>(c.Rip)); }
+            else { const DWORD e = GetLastError(); Log("entry watchpoint arm: tid=%lu rip=%p SetThreadContext failed (err %lu)\r\n", te.th32ThreadID, reinterpret_cast<void*>(c.Rip), e); }
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    if (armedThreads > 0) {
+        g_entryWatchArmed = 1;
+        g_watchEntry = entry;
+        g_watchAddr = p1;   // trailing page = window start; RunEntryScan checks page >= g_watchAddr
+        Log("entry watchpoints armed: entry=%p watch=%p..%p (%d/%d thread(s))\r\n",
+            reinterpret_cast<void*>(entry),
+            p1 ? reinterpret_cast<void*>(p1) : nullptr,
+            p2 ? reinterpret_cast<void*>(p2) : nullptr, armedThreads, seen);
+    }
+    else Log("entry watchpoints arm FAILED: entry=%p watch=%p (0/%d thread(s) seen)\r\n",
+             reinterpret_cast<void*>(entry), p1 ? reinterpret_cast<void*>(p1) : nullptr, seen);
+}
+
+// Fallback entry trigger that needs no debug registers: a 0xCC on the exe entry point. Only installed
+// when the entry page already looks decrypted (the decryption stub is executable at load time), so no
+// encrypted byte is ever corrupted. Redundant when the DR watchpoints armed (DR0 fires first) but a
+// safety net if the DR arming failed entirely.
+static void InstallEntryTrap() noexcept {
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return;
+    // Use EntryWatchRange to resolve the entry (PE header if valid, else module base) - does not
+    // depend on the (possibly obfuscated) PE headers.
+    uintptr_t wAddr = 0, wEnd = 0, entry = 0;
+    if (!EntryWatchRange(wAddr, wEnd, entry)) return;
+    const uint8_t* page = reinterpret_cast<const uint8_t*>(entry & ~static_cast<uintptr_t>(0xFFF));
+    if (!LooksLikeCode(page, 0x1000)) { Log("entry trap: entry page not decrypted yet, skipped\r\n"); return; }
+    ZydisDecodedInstruction in{};
+    in.length = 1;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+    if (InstallTrap(entry, kTrapEntry, in, ops, g_exeBase))
+        Log("entry trap (0xCC) installed at %p\r\n", reinterpret_cast<void*>(entry));
+    else Log("entry trap (0xCC) install failed at %p\r\n", reinterpret_cast<void*>(entry));
+}
+
+// Trap-scan one specific page (used by the DR2/DR3 write watchpoints: the decryption stub just wrote
+// it, so scan it immediately - a full-module walk would be too slow per write).
+static void ScanOnePage(uintptr_t pageAddr) noexcept {
+    __try {
+        // Patch CPUID/XGETBV constants on this freshly decrypted page.
+        // VMProtect's VM interpreter lives in the game image and returns CPUID
+        // results via "mov reg, imm32" constants. These are encrypted until the
+        // page is decrypted; now that it's decrypted, patch them immediately.
+        size_t cpuidPatched = 0;
+        ScanPageForCpuidConstants(pageAddr, cpuidPatched);
+        if (cpuidPatched > 0)
+            Log("ScanOnePage: %zu CPUID constant(s) patched on page %p\r\n",
+                cpuidPatched, reinterpret_cast<void*>(pageAddr));
+
+        HMODULE exe = GetModuleHandleW(nullptr);
+        auto* base = reinterpret_cast<const uint8_t*>(exe);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
+        // PE headers may be OBFUSCATED in packed exes - do not bail out. Use decode-only mode and
+        // accept the page if it lies inside the mapped image (ResolveImageRange, header-independent).
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
+            auto* ntRaw = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (ntRaw->Signature == IMAGE_NT_SIGNATURE && ntRaw->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+                nt = ntRaw;
+            }
+        }
+        const RUNTIME_FUNCTION* rf = nullptr;
+        size_t nrf = 0;
+        if (nt) {
+            const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+            if (dd.VirtualAddress && dd.Size) {
+                rf = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dd.VirtualAddress);
+                nrf = dd.Size / sizeof(RUNTIME_FUNCTION);
+                if (nrf == 0) rf = nullptr;
+            }
+        }
+        // If .pdata is unavailable, rf stays null and nrf stays 0 -> decode-only install.
+        if (nt) {
+            auto* sec = IMAGE_FIRST_SECTION(nt);
+            for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+                if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+                const uint8_t* b = base + sec[si].VirtualAddress;
+                const size_t sz = sec[si].Misc.VirtualSize;
+                const uintptr_t s = reinterpret_cast<uintptr_t>(b);
+                if (pageAddr >= s && pageAddr < s + sz) {
+                    const size_t off = pageAddr - s;
+                    const size_t pageLen = std::min<size_t>(0x1000, sz - off);
+                    ScanPageForTraps(exe, rf, nrf, static_cast<DWORD>(sec[si].VirtualAddress + static_cast<uint32_t>(off)),
+                                     b + off, pageLen, sz - off);
+                    return;
+                }
+            }
+        }
+        // Fallback: whole-image scan of this page. Bounds from ResolveImageRange (header-independent).
+        // If the page is outside the MEM_IMAGE region (packed exe maps decrypted code in a separate
+        // MEM_PRIVATE/MEM_MAPPED region), resolve the region around the page and scan it anyway.
+        uintptr_t scanStart = baseAddr;
+        uintptr_t scanEnd = ResolveImageRange(baseAddr);
+        if (pageAddr < scanStart || pageAddr >= scanEnd) {
+            // Page is in a separate region (e.g. the real entry/decrypted code region).
+            // Resolve the region around the page and scan it directly.
+            const uintptr_t regionEnd = ResolveRegionAround(pageAddr);
+            const uintptr_t regionStart = pageAddr & ~static_cast<uintptr_t>(0xFFF);
+            if (!regionEnd || regionEnd <= regionStart) return;
+            const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+            // Use regionStart as mod so TryInstallTrapDecodeOnly computes target = regionStart + rva
+            // = regionStart + (pageAddr - regionStart) = pageAddr (the correct trap address).
+            const DWORD pageRva = static_cast<DWORD>(pageAddr - regionStart);
+            ScanPageForTraps(reinterpret_cast<HMODULE>(regionStart), rf, nrf, pageRva, page, 0x1000, regionEnd - pageAddr);
+            return;
+        }
+        const DWORD pageRva = static_cast<DWORD>(pageAddr - baseAddr);
+        const uint8_t* page = reinterpret_cast<const uint8_t*>(pageAddr);
+        ScanPageForTraps(exe, rf, nrf, pageRva, page, 0x1000, scanEnd - pageAddr);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
+// Protect every executable (MEM_IMAGE, PAGE_EXECUTE*) page of the exe image as PAGE_EXECUTE_READ
+// (execute+read, NO write). The packer's decryption stub writes decrypted .text into the image;
+// each such write triggers EXCEPTION_ACCESS_VIOLATION. The VEH handler then temporarily restores
+// PAGE_READWRITE, arms a per-page DR2 write watchpoint on the faulting page, and after the write
+// completes (DR2 fires) trap-scans the page and restores PAGE_EXECUTE_READWRITE. This catches EVERY
+// decrypted page deterministically - unlike hardware write watchpoints (2-page DR2/DR3 limit).
+static size_t ProtectImageTextPages() noexcept {
+    size_t n = 0;
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return 0;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+    const uintptr_t end = ResolveImageRange(base);
+    if (!end) return 0;
+    for (uintptr_t addr = base; addr < end; addr += 0x1000) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) < sizeof(mbi)) continue;
+        if (mbi.Type != MEM_IMAGE) continue;
+        // Only protect currently-executable pages (.text). Skip pages already read-only.
+        if (mbi.Protect != PAGE_EXECUTE_READWRITE && mbi.Protect != PAGE_EXECUTE_READ) continue;
+        if (mbi.Protect == PAGE_EXECUTE_READ) continue;   // already no-write
+        DWORD old{};
+        if (DirectVirtualProtect(reinterpret_cast<void*>(addr), 0x1000, PAGE_EXECUTE_READ, &old)) ++n;
+    }
+    return n;
+}
+
+// VEH-side handler for the entry debug-watchpoint system. Depending on the trigger:
+//   kTrapEntry  - entry 0xCC fired: entry page is decrypted; scan the decrypted pages (≤256).
+//   kTrapEntry  - DR0 fired (the exe entry): scan the decrypted pages (≤256) - the page under RIP is
+//                 decrypted by definition, the rest follows as the stub decrypts on.
+//   kTrapEntry  - DR2/DR3 write watchpoint fired: the decryption stub just wrote a .text page. Scan
+//                 THAT page only (a full-module walk per write would be too slow), advance the two
+//                 watchpoint pages to follow the decryption window forward, and arm them again on all
+//                 threads so the next write of the window is caught too.
+// Hardware watchpoints are per-thread, so the (re-)arming walks every thread again; the triggering
+// context is left intact (single step cleared, dr7 restored) and the fresh context is applied after.
+// Returns true if this call did the scan (i.e. it was not skipped because another scan is in flight).
+static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
+    if (InterlockedCompareExchange(&g_entryScanBusy, 1, 0)) return false;
+    size_t scanned = 0;
+    const uintptr_t page = triggerAddr & ~static_cast<uintptr_t>(0xFFF);
+    if (page >= g_watchAddr && page < g_watchEnd && g_watchEnd) {
+        // DR2/DR3 write watchpoint fired: the decryption stub just wrote a .text page.
+        // Do a FULL image scan (256 pages) instead of a small batch: the packer decrypts many
+        // pages between watchpoint fires, and a small batch misses pages that were decrypted
+        // after the previous fire. Do NOT advance the watchpoint window - keep it on the same
+        // pages so every subsequent write to them triggers another full scan.
+        try {
+            HMODULE exe = GetModuleHandleW(nullptr);
+            scanned = ScanDecryptedPages(exe, 256);
+        } catch (...) {}
+        // Keep g_watchAddr unchanged so the watchpoint stays on the same pages.
+        AdvanceEntryWatchpoints();
+        Log("entry watchpoint scan: %zu page(s) scanned from %p (full image scan, window kept)\r\n",
+            scanned, reinterpret_cast<void*>(page));
+    } else {
+        // The 0xCC trap at entry fired: the entry page is decrypted. Scan it and the surrounding
+        // entry region. The entry may live in a separate MEM_PRIVATE/MEM_MAPPED region (packed exe
+        // maps decrypted code outside the MEM_IMAGE image), so scan the entry region directly
+        // instead of relying on ScanDecryptedPages (which only covers the MEM_IMAGE range).
+        try {
+            HMODULE exe = GetModuleHandleW(nullptr);
+            const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(exe);
+            const uintptr_t imageEnd = ResolveImageRange(baseAddr);
+            const uintptr_t entryPage = page;
+            if (entryPage >= imageEnd || entryPage < baseAddr) {
+                // Entry is in a separate region: scan pages in the entry region directly.
+                const uintptr_t regionEnd = ResolveRegionAround(entryPage);
+                Log("entry scan: entry region=%p..%p (%zu pages)\r\n",
+                    reinterpret_cast<void*>(entryPage & ~static_cast<uintptr_t>(0xFFF)),
+                    reinterpret_cast<void*>(regionEnd),
+                    (regionEnd - (entryPage & ~static_cast<uintptr_t>(0xFFF))) / 0x1000);
+                uintptr_t regionStart = entryPage & ~static_cast<uintptr_t>(0xFFF);
+                if (regionEnd > regionStart) {
+                    const uintptr_t nPages = (regionEnd - regionStart) / 0x1000;
+                    const size_t maxScan = std::min<size_t>(nPages, 256);
+                    for (size_t pg = 0; pg < maxScan; ++pg) {
+                        const uintptr_t pageAddr = regionStart + pg * 0x1000;
+                        const uint8_t* pgPtr = reinterpret_cast<const uint8_t*>(pageAddr);
+                        if (!LooksLikeCode(pgPtr, 0x1000)) continue;
+                        AcquireSRWLockExclusive(&g_trapLock);
+                        const bool done = g_scannedPages.count(pageAddr) != 0;
+                        if (!done) g_scannedPages.insert(pageAddr);
+                        ReleaseSRWLockExclusive(&g_trapLock);
+                        if (done) continue;
+                        // Decode-only: no .pdata for this region, so rf/nrf stay 0.
+                        const DWORD rva = static_cast<DWORD>(pageAddr - regionStart);
+                        ScanPageForTraps(reinterpret_cast<HMODULE>(regionStart), nullptr, 0, rva, pgPtr, 0x1000, regionEnd - pageAddr);
+                        ++scanned;
+                    }
+                }
+            }
+            // VMProtect virtualizes CPUID: the VM interpreter in the stub uses native CPUID
+            // to query real CPU features. Scan a larger raw region around the entry point
+            // (up to 4 MiB) to find and trap those native CPUID instructions.
+            const uintptr_t vmScanStart = entryPage & ~static_cast<uintptr_t>(0xFFF);
+            const uintptr_t vmScanEnd = vmScanStart + (4ull << 20);  // 4 MiB from entry page
+            size_t vmCpuid = 0, vmXgetbv = 0, vmTz = 0, vmLz = 0;
+            const size_t vmScanned = ScanRawRegionForTraps(vmScanStart, vmScanEnd, vmCpuid, vmXgetbv, vmTz, vmLz);
+            if (vmCpuid + vmXgetbv + vmTz + vmLz > 0)
+                Log("VM stub scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                    vmScanned, vmCpuid, vmXgetbv, vmTz, vmLz);
+            else
+                Log("VM stub scan: %zu page(s), no traps found\r\n", vmScanned);
+
+            // VMProtect VM interpreter: scan executable MEM_PRIVATE regions for native CPUID/XGETBV.
+            // Run synchronously in RunEntryScan (game is paused on entry trap) so traps are
+            // installed BEFORE the game resumes and checks CPUID. Fast pattern search makes
+            // this fast enough to not block the game.
+            // VMProtect may recreate its CPUID/XGETBV handlers after we patch them.
+            // Run the scan every entry scan (not just once) to catch recreated handlers.
+            {
+                Log("ALL private regions scan: starting (executable only, synchronous)\r\n");
+                size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
+                const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
+                if (allCpuid + allXgetbv + allTz + allLz > 0)
+                    Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                        allScanned, allCpuid, allXgetbv, allTz, allLz);
+                else
+                    Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
+            }
+
+            // VMProtect virtualizes CPUID: no native CPUID instructions exist in the process.
+            // The VM interpreter fakes CPUID results with hardcoded constants. Find the
+            // vendor string ("GenuineIntel"/"AuthenticAMD") in the VM CPUID handler and
+            // patch the leaf 7 EBX constant to set the AVX2 bit (0x20).
+            size_t cpuidPatched = 0;
+            ScanAndPatchVmProtectCpuid(cpuidPatched);
+            InterlockedExchange(&g_cpuidPatchActive, 1);
+            g_lastCpuidPatchScan = GetTickCount();
+            // Immediate verify: VMProtect may have already re-encrypted some constants
+            // between the patch and this point. Re-patch any that were restored.
+            if (cpuidPatched > 0) {
+                const size_t vp0 = VerifyAndRepatchSites();
+                if (vp0 > 0)
+                    Log("VMProtect CPUID patch: %zu patched, %zu immediately re-patched\r\n", cpuidPatched, vp0);
+            }
+            if (cpuidPatched > 0)
+                Log("VMProtect CPUID patch: %zu AVX2 constant(s) patched\r\n", cpuidPatched);
+            else
+                Log("VMProtect CPUID patch: no AVX2 constants found (vendor string not found)\r\n");
+
+            // Also scan the standard image region (the packer stub's own code may contain traps).
+            scanned += ScanDecryptedPages(exe, 256);
+        } catch (...) {}
+        if (g_prescan) InterlockedExchange(&g_prescanPending, 1);
+        Log("entry scan: %zu decrypted page(s) trap-scanned\r\n", scanned);
+        // The packer manages page protections itself (VirtualProtect RW -> write -> EXECUTE_READ),
+        // so hardware/page-protection watchpoints do not catch decryption writes. Decryption catching
+        // relies on the worker thread's periodic ScanDecryptedPages sweep: the packer makes pages
+        // executable one at a time, and the worker scans executable MEM_IMAGE pages as they decrypt.
+        // (We cannot hook VirtualProtect/NtProtectVirtualMemory - the packer detours both exports.)
+        DisarmEntryBreakpoint();
+        // Activate page-protection mode: set game image .text pages to PAGE_EXECUTE_READ.
+        // VMProtect's decryption stub writes decrypted code into these pages; each write
+        // triggers EXCEPTION_ACCESS_VIOLATION. The VEH handler then restores RW, arms a
+        // per-page DR2 write trap, and after the write completes calls ScanOnePage which
+        // patches CPUID/XGETBV constants on the freshly decrypted page. Without this,
+        // ScanOnePage is never called and CPUID constants in the game image are never patched.
+        {
+            const size_t protectedPages = ProtectImageTextPages();
+            if (protectedPages > 0) {
+                InterlockedExchange(&g_pageProtectionActive, 1);
+                Log("page protection: %zu image .text page(s) set to EXECUTE_READ\r\n", protectedPages);
+            }
+        }
+        // After entry scan: DO NOT arm VM stub write watchpoints on the entry region.
+        // VMProtect writes to the VM stub entry page (0x15DE...) on EVERY VM cycle (re-encrypt/
+        // decrypt), so a write watchpoint there fires constantly and traps the game in an
+        // infinite single-step loop — the game never passes the entry point and hangs.
+        // The entry scan above already patched all CPUID constants on the decrypted pages.
+        // The worker thread's periodic scans (VerifyAndRepatchSites every 50ms +
+        // ScanAndPatchVmProtectCpuid every 500ms) handle re-patching any constants VMProtect
+        // restores. Select the watch pages for reference but do not arm them.
+        SelectVmStubWatchPages();
+        // g_vmStubWatchArmed stays 0 — no DR2/DR3 write watchpoints on the entry region.
+    }
+    InterlockedExchange(&g_entryScanBusy, 0);
+    return true;
+}
+
+// (Re-)arm the two write watchpoints on every thread from the current window position. The exe entry
+// (DR0) is kept fixed. Runs on the VEH thread right after a watchpoint fired; the caller has already
+// cleared the single-step flag and restored dr7, so applying a fresh context here is safe.
+static void AdvanceEntryWatchpoints() noexcept {
+    if (!g_entryWatchArmed || !g_watchAddr || !g_watchEnd) return;
+    // Use the stored entry (header-independent) rather than re-parsing PE headers.
+    const uintptr_t entry = g_watchEntry;
+    uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
+    if (p2 >= g_watchEnd) p2 = 0;
+    uint32_t dr7 = 0x1u;                                               // DR0: L0 (execute at entry)
+    if (p1) dr7 |= 0x60010u;                                          // DR2: L2 + RW2=11 (memory write)
+    if (p2) dr7 |= 0x180040u;                                         // DR3: L3 + RW3=11 (memory write)
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            // NOTE: every thread is armed, including the triggering (decryption) one - its cleared
+            // DR2/DR3 would otherwise miss the next page write.
+            HANDLE th = OpenThread(THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                   THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_ALL;
+            DWORD prevSuspend = 0;
+            if (!GetThreadContext(th, &c)) {
+                prevSuspend = SuspendThread(th);
+                if (prevSuspend == static_cast<DWORD>(-1)) { CloseHandle(th); continue; }
+                if (!GetThreadContext(th, &c)) { ResumeThread(th); CloseHandle(th); continue; }
+            }
+            c.Dr0 = static_cast<DWORD64>(entry);
+            c.Dr2 = static_cast<DWORD64>(p1);
+            c.Dr3 = static_cast<DWORD64>(p2);
+            c.Dr7 = dr7;
+            if (prevSuspend != 0) ResumeThread(th);
+            SetThreadContext(th, &c);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+}
+
+// Re-arm a single CONTEXT (the currently-executing trigger thread) with the current watchpoint window.
+// Used when RunEntryScan was skipped because another scan is in flight: the firing bits were cleared in
+// the VEH but the in-flight scan will not touch this thread's registers, so without this the thread
+// would stay deaf to the next decryption write.
+static void RearmThreadWatchpoints(CONTEXT* c) noexcept {
+    if (!g_entryWatchArmed || !c || !g_watchEnd) return;
+    // Use the stored entry (header-independent) rather than re-parsing PE headers.
+    const uintptr_t entry = g_watchEntry;
+    uintptr_t p1 = g_watchAddr, p2 = p1 + 0x1000;
+    if (p2 >= g_watchEnd) p2 = 0;
+    uint32_t dr7 = 0x1u;                                               // DR0: L0 (execute at entry)
+    if (p1) dr7 |= 0x60010u;                                          // DR2: L2 + RW2=11 (memory write)
+    if (p2) dr7 |= 0x180040u;                                         // DR3: L3 + RW3=11 (memory write)
+    c->Dr0 = static_cast<DWORD64>(entry);
+    c->Dr2 = static_cast<DWORD64>(p1);
+    c->Dr3 = static_cast<DWORD64>(p2);
+    c->Dr7 = dr7;
+}
+
+static void ScanModuleForTraps(HMODULE mod) noexcept {
+    // Do NOT bail out on obfuscated headers or a missing .pdata: ScanPagesForTraps handles both
+    // (header-independent range via VirtualQuery; decode-only install when .pdata is unavailable).
+    size_t nCpuid, nXgetbv, nTz, nLz;
+    ScanPagesForTraps(mod, false, static_cast<size_t>(-1), nCpuid, nXgetbv, nTz, nLz);
     Log("trap scan: cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n", nCpuid, nXgetbv, nTz, nLz);
 }
 
@@ -4636,16 +6592,22 @@ static uint8_t* g_ipfpAddr = nullptr;
 static uint8_t g_ipfpOrig[12]{};
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static IPFP_t g_realIpfp = nullptr;
+static volatile LONG g_ipfpAvxCalls = 0;   // count of AVX (39) calls
+static volatile LONG g_ipfpAvx2Calls = 0;  // count of AVX2 (40) calls
+static volatile LONG g_gexsfCalls = 0;     // count of GetEnabledXStateFeatures calls
 static GEXSF_t g_realGexsf = nullptr;
 static BOOL WINAPI Hook_IsProcessorFeaturePresent(DWORD f) {
-    if (g_spoofMode != 0) {                              // consistent with the CPUID spoof (SpoofCpuid / SpoofAvx2)
-        if (f == 39) return TRUE;                        // PF_AVX_INSTRUCTIONS_AVAILABLE
-        if (f == 40) return g_spoofAvx2 ? TRUE : FALSE;  // PF_AVX2_INSTRUCTIONS_AVAILABLE
-    }
+    if (f == 39) InterlockedIncrement(&g_ipfpAvxCalls);
+    if (f == 40) InterlockedIncrement(&g_ipfpAvx2Calls);
+    if (g_spoofMode != 0 && f == 39) return TRUE;                  // PF_AVX_INSTRUCTIONS_AVAILABLE
+    if (g_spoofMode != 0 && f == 40) return g_spoofAvx2 ? TRUE : FALSE;  // PF_AVX2_INSTRUCTIONS_AVAILABLE
     return g_realIpfp ? g_realIpfp(f) : FALSE;
 }
 static DWORD64 WINAPI Hook_GetEnabledXStateFeatures(void) {
-    return (g_realGexsf ? g_realGexsf() : 0) | 7;        // x87 | SSE | AVX
+    InterlockedIncrement(&g_gexsfCalls);
+    // XState bitmask: 0x7 (x87|SSE|AVX) | 0x20 (AVX2) | 0x40 (FMA) | 0x80 (BMI1) | 0x100 (BMI2)
+    // 0x1E7 = x87|SSE|AVX|AVX2|FMA|BMI1|BMI2
+    return (g_realGexsf ? g_realGexsf() : 0) | 0x1E7;
 }
 
 static void HookImports(HMODULE mod) noexcept {
@@ -4670,13 +6632,13 @@ static void HookImports(HMODULE mod) noexcept {
             if (!repl) continue;
             DWORD oldProt{};
             if (thunk->u1.Function == reinterpret_cast<ULONGLONG>(repl)) continue;       // already hooked
-            if (VirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &oldProt)) {
+            if (DirectVirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &oldProt)) {
                 const ULONGLONG origFn = thunk->u1.Function;
                 thunk->u1.Function = reinterpret_cast<ULONGLONG>(repl);
                 AcquireSRWLockExclusive(&g_iatLock);
                 try { g_iatHooks.push_back(IatHook{ &thunk->u1.Function, origFn, reinterpret_cast<ULONGLONG>(repl) }); } catch (...) {}
                 ReleaseSRWLockExclusive(&g_iatLock);
-                DWORD ig{}; VirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), oldProt, &ig);
+                DWORD ig{}; DirectVirtualProtect(&thunk->u1.Function, sizeof(ULONGLONG), oldProt, &ig);
                 Log("hooked import %s\r\n", name->Name);
             }
         }
@@ -4687,8 +6649,27 @@ static void EarlyInstall() noexcept {
     HMODULE exe = GetModuleHandleW(nullptr);
     g_exeBase = reinterpret_cast<uintptr_t>(exe);
     HookImports(exe);
-    if (ModuleCodeLooksReady(exe)) ScanModuleForTraps(exe);
-    else Log("main module code looks packed/encrypted; will scan once it is decrypted\r\n");
+    if (ModuleCodeLooksReady(exe)) {
+        ScanModuleForTraps(exe);
+    } else {
+        Log("main module code looks packed/encrypted; incremental scan armed (entry watchpoints set)\r\n");
+        uintptr_t wAddr = 0, wEnd = 0, wEntry = 0;
+        if (EntryWatchRange(wAddr, wEnd, wEntry)) {
+            g_watchAddr = wAddr;
+            g_watchEnd = wEnd;
+            InstallEntryWatchpoints();
+            // Always install the 0xCC entry trap too: DR-watchpoints are armed on the threads visible
+            // in the snapshot, but the suspended main thread (which will execute the entry) may not be
+            // among them. The 0xCC trap fires on ANY thread that reaches the entry, so it is the
+            // reliable trigger when the PE header is obfuscated and the main thread is not in the
+            // snapshot. DR-watchpoints remain a faster path when they do fire.
+            InstallEntryTrap();
+            // The entry stub is already decrypted (it is running). Scan the decrypted pages NOW so any
+            // CPUID in the already-decrypted entry code is trapped before the AVX2 check runs.
+            try { ScanDecryptedPages(exe, 64); } catch (...) {}
+        }
+        else Log("entry watchpoint arm: no image range found\r\n");
+    }
 }
 
 
@@ -4701,6 +6682,7 @@ typedef LONG (NTAPI* LdrRegFn)(ULONG, LdrNotifFn, PVOID, PVOID*);
 typedef LONG (NTAPI* LdrUnregFn)(PVOID);
 struct PurgeReq { uintptr_t lo; size_t size; };
 static std::vector<HMODULE> g_pendingMods;                      // guarded by g_modLock
+static std::vector<HMODULE> g_packedMods;                       // packed modules awaiting lazy decryption; guarded by g_modLock
 static std::vector<PurgeReq> g_unloadedMods;                    // guarded by g_modLock (unload notifications, handled by the worker)
 static SRWLOCK g_modLock = SRWLOCK_INIT;
 static std::unordered_set<HMODULE> g_doneMods;                 // worker thread only
@@ -4723,6 +6705,7 @@ static void PurgeRange(uintptr_t lo, size_t size) noexcept {
     ReleaseSRWLockExclusive(&g_hotLock);
     AcquireSRWLockExclusive(&g_trapLock);
     for (auto it = g_traps.begin(); it != g_traps.end(); ) { if (it->first >= lo && it->first < hi) it = g_traps.erase(it); else ++it; }
+    for (auto it = g_scannedPages.begin(); it != g_scannedPages.end(); ) { if (*it >= lo && *it < hi) it = g_scannedPages.erase(it); else ++it; }
     ReleaseSRWLockExclusive(&g_trapLock);
     AcquireSRWLockExclusive(&g_iatLock);
     g_iatHooks.erase(std::remove_if(g_iatHooks.begin(), g_iatHooks.end(), [&](const IatHook& h) {
@@ -4873,8 +6856,12 @@ static void ProcessModule(HMODULE m) noexcept {
     Log("scan module %ls @ %p\r\n", bn, static_cast<void*>(m));   // the last such line names the culprit if a crash follows
     bool ready = false;
     if (!ScanModuleGuarded(m, ready)) { Log("module %ls: unreadable or not a 64-bit PE, skipped\r\n", bn); return; }
-    if (!ready) { Log("module %ls looks packed; skipped\r\n", bn); return; }
-    if (g_prescan && ImageStillMapped(m)) PrescanModule(m);
+    if (ready) { if (g_prescan && ImageStillMapped(m)) PrescanModule(m); return; }
+    Log("module %ls looks packed; incremental scan armed\r\n", bn);
+    AcquireSRWLockExclusive(&g_modLock);
+    if (std::find(g_packedMods.begin(), g_packedMods.end(), m) == g_packedMods.end()) g_packedMods.push_back(m);
+    ReleaseSRWLockExclusive(&g_modLock);
+    ScanDecryptedPages(m, 32);
 }
 static void DrainModuleQueue() noexcept {
     std::vector<HMODULE> mods;
@@ -4883,7 +6870,14 @@ static void DrainModuleQueue() noexcept {
     mods.swap(g_pendingMods); gone.swap(g_unloadedMods);
     ReleaseSRWLockExclusive(&g_modLock);
     if (!gone.empty()) {                                // unloaded code: forget its sites/traps/hooks, then caches
-        for (const PurgeReq& r : gone) { PurgeRange(r.lo, r.size); g_doneMods.erase(reinterpret_cast<HMODULE>(r.lo)); }
+        for (const PurgeReq& r : gone) {
+            PurgeRange(r.lo, r.size);
+            g_doneMods.erase(reinterpret_cast<HMODULE>(r.lo));
+            AcquireSRWLockExclusive(&g_modLock);
+            g_packedMods.erase(std::remove_if(g_packedMods.begin(), g_packedMods.end(), [&](HMODULE m) {
+                return reinterpret_cast<uintptr_t>(m) == r.lo; }), g_packedMods.end());
+            ReleaseSRWLockExclusive(&g_modLock);
+        }
         g_funcCache.clear(); g_rwxPages.clear();
     }
     for (HMODULE m : mods) {
@@ -4892,13 +6886,32 @@ static void DrainModuleQueue() noexcept {
     }
 }
 
+// Packed DLLs decrypt lazily too: give every still-packed module a small slice of the incremental scan
+// on each worker pass, so its traps appear as soon as each page decrypts.
+static void DrainPackedModules() noexcept {
+    std::vector<HMODULE> mods;
+    AcquireSRWLockExclusive(&g_modLock);
+    mods = g_packedMods;
+    ReleaseSRWLockExclusive(&g_modLock);
+    for (HMODULE m : mods) {
+        if (InterlockedCompareExchange(&g_stopWorker, 0, 0)) return;
+        if (!ImageStillMapped(m)) {
+            AcquireSRWLockExclusive(&g_modLock);
+            g_packedMods.erase(std::remove(g_packedMods.begin(), g_packedMods.end(), m), g_packedMods.end());
+            ReleaseSRWLockExclusive(&g_modLock);
+            continue;
+        }
+        ScanDecryptedPages(m, 8);
+    }
+}
+
 // kernelbase!IsProcessorFeaturePresent is also reached through GetProcAddress and from DLLs, which the IAT hook misses.
 // The replacement does what the original does (reads KUSER_SHARED_DATA) and reports AVX/AVX2 as present.
 static BOOL WINAPI Hook_IpfpInline(DWORD f) {
-    if (g_spoofMode != 0) {
-        if (f == 39) return TRUE;
-        if (f == 40) return g_spoofAvx2 ? TRUE : FALSE;
-    }
+    if (f == 39) InterlockedIncrement(&g_ipfpAvxCalls);
+    if (f == 40) InterlockedIncrement(&g_ipfpAvx2Calls);
+    if (g_spoofMode != 0 && f == 39) return TRUE;
+    if (g_spoofMode != 0 && f == 40) return g_spoofAvx2 ? TRUE : FALSE;
     if (f >= 64) return FALSE;
     return *reinterpret_cast<volatile const BOOLEAN*>(0x7FFE0274ull + f) ? TRUE : FALSE;
 }
@@ -4908,16 +6921,21 @@ static void InlineHookIpfp() noexcept {
     if (!p) return;
     DWORD old{};
     if (g_ipfpAddr) return;                                  // already hooked
-    if (!VirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) return;
+    if (!DirectVirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) return;
     std::memcpy(g_ipfpOrig, p, sizeof(g_ipfpOrig)); g_ipfpAddr = p;
     uint8_t code[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };       // mov rax, imm64 ; jmp rax
     void* fn = reinterpret_cast<void*>(&Hook_IpfpInline);
     std::memcpy(code + 2, &fn, 8);
     std::memcpy(p, code, sizeof(code));
     FlushInstructionCache(GetCurrentProcess(), p, sizeof(code));
-    DWORD ig{}; VirtualProtect(p, 16, old, &ig);
+    DWORD ig{}; DirectVirtualProtect(p, 16, old, &ig);
     Log("inline hook: kernelbase!IsProcessorFeaturePresent\r\n");
 }
+
+// NOTE: We do NOT hook NtProtectVirtualMemory. The packer detours both kernel32!VirtualProtect
+// and ntdll!NtProtectVirtualMemory via detours-style trampolines. Patching either export would
+// clobber the packer's trampoline and crash. Instead, we use a direct syscall stub (DirectVirtualProtect)
+// for ALL our own page-protection changes, bypassing the hooked exports entirely.
 
 // Undo every hook that points into this DLL (IAT entries, the kernelbase inline hook, the unhandled-exception filter):
 // after FreeLibrary they would call into unmapped memory.
@@ -4929,21 +6947,26 @@ static void UnhookAll() noexcept {
         if (!VirtualQuery(h.thunk, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) continue;
         if (*h.thunk != h.repl) continue;                      // somebody else re-hooked it: leave it alone
         DWORD old{};
-        if (VirtualProtect(h.thunk, sizeof(ULONGLONG), PAGE_READWRITE, &old)) {
+        if (DirectVirtualProtect(h.thunk, sizeof(ULONGLONG), PAGE_READWRITE, &old)) {
             *h.thunk = h.orig;
-            DWORD ig{}; VirtualProtect(h.thunk, sizeof(ULONGLONG), old, &ig);
+            DWORD ig{}; DirectVirtualProtect(h.thunk, sizeof(ULONGLONG), old, &ig);
         }
     }
     g_iatHooks.clear();
     ReleaseSRWLockExclusive(&g_iatLock);
     if (g_ipfpAddr) {
         DWORD old{};
-        if (VirtualProtect(g_ipfpAddr, 16, PAGE_EXECUTE_READWRITE, &old)) {
+        if (DirectVirtualProtect(g_ipfpAddr, 16, PAGE_EXECUTE_READWRITE, &old)) {
             std::memcpy(g_ipfpAddr, g_ipfpOrig, sizeof(g_ipfpOrig));
             FlushInstructionCache(GetCurrentProcess(), g_ipfpAddr, sizeof(g_ipfpOrig));
-            DWORD ig{}; VirtualProtect(g_ipfpAddr, 16, old, &ig);
+            DWORD ig{}; DirectVirtualProtect(g_ipfpAddr, 16, old, &ig);
         }
         g_ipfpAddr = nullptr;
+    }
+    if (g_vpStub) {
+        // Free the direct syscall stub (no hook to restore - we never patched any export).
+        VirtualFree(g_vpStub, 0, MEM_RELEASE);
+        g_vpStub = nullptr;
     }
     LPTOP_LEVEL_EXCEPTION_FILTER cur = SetUnhandledExceptionFilter(g_prevUef);
     if (cur && cur != CrashFilter) SetUnhandledExceptionFilter(cur);   // the game installed its own: keep it
@@ -4976,14 +6999,17 @@ static void DumpSlowSites() noexcept {
 static DWORD WINAPI WorkerMain(LPVOID) {
     HMODULE exe = GetModuleHandleW(nullptr);
     bool scanned = ModuleCodeLooksReady(exe);
+    if (scanned) ScanModuleForTraps(exe);
+    else ScanDecryptedPages(exe, 64);
     const DWORD start = GetTickCount();
     DWORD lastBoost = 0, lastEmuLog = 0;
 	bool prescanned = false;
     DWORD lastSlowDump = 0;
     if (g_scanModules) QueueLoadedModules();
     while (!InterlockedCompareExchange(&g_stopWorker, 0, 0)) {
-        // Wakes immediately when a site turns hot; otherwise every few ms for housekeeping.
-        if (WaitForSingleObject(g_hotEvent, 5) == WAIT_OBJECT_0) {
+        // Wakes immediately when a site turns hot; otherwise poll often - a packed exe decrypts lazily and
+        // newly decrypted pages must be trap-scanned before the game executes their CPUID checks.
+        if (WaitForSingleObject(g_hotEvent, 1) == WAIT_OBJECT_0) {
             {   // spin ~300 us so that sites becoming hot together are patched with one pair of CPU-wide barriers
                 LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
                 do { YieldProcessor(); QueryPerformanceCounter(&t1); } while ((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart < 300);
@@ -4995,11 +7021,44 @@ static DWORD WINAPI WorkerMain(LPVOID) {
             }
         }
         const DWORD elapsed = GetTickCount() - start;
-        if (!scanned && elapsed < 120000) {            // packed exe: wait until .text is decrypted, then scan once
-            if (ModuleCodeLooksReady(exe)) { ScanModuleForTraps(exe); scanned = true; }
+        if (elapsed < 180000) ScanDecryptedPages(exe, 16);      // packed exe: trap-scan pages as they decrypt
+		if (g_prescan && !prescanned && (g_prescanPending || ModuleCodeLooksReady(exe))) { prescanned = true; PrescanModule(exe); }
+        // VMProtect VM interpreter: one-time scan of all MEM_PRIVATE regions for native CPUID/XGETBV.
+        // Done in the worker thread (not RunEntryScan) to avoid blocking the game.
+        // Periodic re-scan: VMProtect recreates handlers. Only scan every 5 seconds.
+        if (!g_allPrivateScanned || (GetTickCount() - g_lastPrivateScan > 5000)) {
+            g_lastPrivateScan = GetTickCount();
+            Log("ALL private regions scan: starting (executable only, periodic)\r\n");
+            size_t allCpuid = 0, allXgetbv = 0, allTz = 0, allLz = 0;
+            const size_t allScanned = ScanAllPrivateRegionsForTraps(allCpuid, allXgetbv, allTz, allLz);
+            if (allCpuid + allXgetbv + allTz + allLz > 0)
+                Log("ALL private regions scan: %zu page(s), cpuid=%zu xgetbv=%zu tzcnt=%zu lzcnt=%zu\r\n",
+                    allScanned, allCpuid, allXgetbv, allTz, allLz);
+            else
+                Log("ALL private regions scan: %zu page(s), no traps found\r\n", allScanned);
         }
-		if (scanned && !prescanned && g_prescan) { prescanned = true; PrescanModule(exe); }
-        if (g_scanModules) DrainModuleQueue();
+        // VMProtect re-encrypts/restores patched CPUID constants after each VM entry.
+        // Two-tier re-patch:
+        // 1. VerifyAndRepatchSites: fast O(n) check of tracked patched addresses (50ms).
+        // 2. ScanAndPatchVmProtectCpuid: full memory scan to catch newly-created handlers (500ms).
+        if (g_cpuidPatchActive) {
+            const DWORD now = GetTickCount();
+            if (g_lastVerifyScan == 0) g_lastVerifyScan = now;
+            if (now - g_lastVerifyScan > 50) {
+                g_lastVerifyScan = now;
+                const size_t vp = VerifyAndRepatchSites();
+                if (vp > 0)
+                    Log("CPUID patch verify: %zu site(s) re-patched (VMProtect restored original)\r\n", vp);
+            }
+            if (now - g_lastCpuidPatchScan > 500) {
+                g_lastCpuidPatchScan = now;
+                size_t rePatched = 0;
+                const size_t reRegions = ScanAndPatchVmProtectCpuid(rePatched);
+                if (rePatched > 0)
+                    Log("CPUID patch re-scan: %zu constant(s) re-patched across %zu region(s)\r\n", rePatched, reRegions);
+            }
+        }
+        if (g_scanModules) { DrainModuleQueue(); DrainPackedModules(); }
         if (elapsed - lastSlowDump >= 10000) { lastSlowDump = elapsed; DumpSlowSites(); }
         if (elapsed - lastBoost >= 1000) { lastBoost = elapsed; BoostAudioThreads(); }
         if (elapsed - lastEmuLog >= 1000) {
@@ -5285,7 +7344,141 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         ep->ContextRecord->Rip = reinterpret_cast<DWORD64>(tr);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-	if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) {
+    if (code == EXCEPTION_SINGLE_STEP) {
+        // VM stub write watchpoint: DR2/DR3 armed on VMProtect VM stub pages containing critical
+        // CPUID constants (leaf 7 EBX = AVX2). VMProtect re-encrypts these pages on every VM cycle;
+        // when it decrypts (writes decrypted code), this fires. Re-patch the constants on the
+        // triggered page immediately, then re-arm the watchpoint on this thread.
+        if (g_vmStubWatchArmed && ep->ContextRecord) {
+            const uintptr_t dr2 = static_cast<uintptr_t>(ep->ContextRecord->Dr2);
+            const uintptr_t dr3 = static_cast<uintptr_t>(ep->ContextRecord->Dr3);
+            const uint32_t dr7 = static_cast<uint32_t>(ep->ContextRecord->Dr7);
+            uintptr_t firedPage = 0;
+            bool dr2Fired = (dr7 & 0x60010u) != 0;
+            bool dr3Fired = (dr7 & 0x180040u) != 0;
+            if (dr2Fired) firedPage = dr2;
+            else if (dr3Fired) firedPage = dr3;
+            if (firedPage) {
+                // Clear the firing bits on this thread
+                if (dr2Fired) { ep->ContextRecord->Dr2 = 0; ep->ContextRecord->Dr7 &= ~0x60010u; }
+                if (dr3Fired) { ep->ContextRecord->Dr3 = 0; ep->ContextRecord->Dr7 &= ~0x180040u; }
+                const uintptr_t pageStart = firedPage & ~static_cast<uintptr_t>(0xFFF);
+                size_t totalPatched = 0;
+                // VM stub page was just decrypted: scan it for CPUID/XGETBV constants.
+                // The stub was encrypted during the entry scan, so no tracked sites exist
+                // on these pages — we must scan the freshly decrypted code.
+                size_t pagePatched = 0;
+                ScanPageForCpuidConstants(pageStart, pagePatched);
+                totalPatched += pagePatched;
+                // Also re-patch any tracked sites on this page (in case of re-encryption)
+                size_t repatched = 0;
+                {
+                    AcquireSRWLockShared(&g_patchSitesLock);
+                    for (const PatchSite& site : g_patchedSites) {
+                        if ((site.addr & ~static_cast<uintptr_t>(0xFFF)) != pageStart) continue;
+                        DWORD oldProt = 0;
+                        if (!DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, PAGE_READWRITE, &oldProt)) continue;
+                        const uint32_t curVal = SafeReadU32(site.addr);
+                        if (curVal == site.expected && curVal != 0) continue;
+                        *reinterpret_cast<uint32_t*>(site.addr) = site.expected;
+                        DirectVirtualProtect(reinterpret_cast<void*>(site.addr), 4, static_cast<DWORD>(oldProt), &oldProt);
+                        ++repatched;
+                    }
+                    ReleaseSRWLockShared(&g_patchSitesLock);
+                }
+                totalPatched += repatched;
+                if (totalPatched > 0) {
+                    const DWORD now = GetTickCount();
+                    if (now - g_vmStubWatchLastFire > 1000) {
+                        g_vmStubWatchLastFire = now;
+                        Log("VM stub watchpoint: %zu new + %zu re-patched = %zu on page %p\r\n",
+                            pagePatched, repatched, totalPatched, reinterpret_cast<void*>(pageStart));
+                    }
+                }
+                // Re-arm DR2/DR3 on this thread (the other page may still need watching)
+                uint32_t dr7Re = 0;
+                if (g_vmStubWatchPages[0]) dr7Re |= 0x60010u;
+                if (g_vmStubWatchPages[1]) dr7Re |= 0x180040u;
+                ep->ContextRecord->Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]);
+                ep->ContextRecord->Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]);
+                ep->ContextRecord->Dr7 = (ep->ContextRecord->Dr7 & ~(0x60010u | 0x180040u)) | dr7Re;
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Per-page DR2 write trap (page-protection mode): the packer just wrote a decrypted .text
+        // page. Scan it, restore EXECUTE_READWRITE, and clear the trap. This is distinguished from
+        // the entry watchpoint DR2 by g_pageWriteTrapArmed.
+        if (g_pageWriteTrapArmed && ep->ContextRecord) {
+            const uintptr_t pg = g_pageWriteTrapPage;
+            ep->ContextRecord->Dr2 = 0;
+            ep->ContextRecord->Dr7 &= ~0x60010u;
+            g_pageWriteTrapArmed = 0;
+            g_pageWriteTrapPage = 0;
+            if (pg) {
+                ScanOnePage(pg);
+                DWORD oldProt{};
+                DirectVirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_EXECUTE_READWRITE, &oldProt);
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Debug-watchpoint trigger (entry execute / .text write watchpoint). Identify WHICH register
+        // fired: DR0 = entry execute (L0+g0), DR2 = write to the trailing watched page, DR3 = write to
+        // the leading watched page. Clear only the firing bit + its register, then let RunEntryScan
+        // handle the scan (it re-arms the write watchpoints for the next decryption window).
+        if (!g_entryWatchArmed || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+        const uintptr_t dr0 = static_cast<uintptr_t>(ep->ContextRecord->Dr0);
+        const uintptr_t dr2 = static_cast<uintptr_t>(ep->ContextRecord->Dr2);
+        const uintptr_t dr3 = static_cast<uintptr_t>(ep->ContextRecord->Dr3);
+        const uint32_t dr7 = static_cast<uint32_t>(ep->ContextRecord->Dr7);
+        uintptr_t trigger = 0;
+        if (dr7 & 0x1u) trigger = dr0;                               // DR0: L0 (entry execute breakpoint)
+        else if (dr7 & 0x60010u) trigger = dr2;                      // DR2: L2+RW2=11 (write watchpoint trailing)
+        else if (dr7 & 0x180040u) trigger = dr3;                     // DR3: L3+RW3=11 (write watchpoint leading)
+        if (!trigger) return EXCEPTION_CONTINUE_SEARCH;
+        if (dr7 & 0x1u) { ep->ContextRecord->Dr0 = 0; ep->ContextRecord->Dr7 &= ~0x1u; }  // entry already executed: drop DR0
+        else {
+            if (dr7 & 0x60010u) { ep->ContextRecord->Dr2 = 0; ep->ContextRecord->Dr7 &= ~0x60010u; }
+            if (dr7 & 0x180040u) { ep->ContextRecord->Dr3 = 0; ep->ContextRecord->Dr7 &= ~0x180040u; }
+        }
+        // If a scan is already in flight (RunEntryScan returned false), this thread's firing bits were
+        // cleared but nothing re-armed it -> re-arm from the current window so it is not deaf to the
+        // next decryption write.
+        RunEntryScan(trigger);
+        // DR0 was already cleared above. No VM stub write watchpoints are armed
+        // (g_vmStubWatchArmed=0) — clear any stale DR2/DR3 bits so the game can continue
+        // execution without being trapped. Periodic worker scans handle re-patching.
+        if (ep->ContextRecord) {
+            ep->ContextRecord->Dr2 = 0;
+            ep->ContextRecord->Dr3 = 0;
+            ep->ContextRecord->Dr7 = ep->ContextRecord->Dr7 & ~(0x60010u | 0x180040u);
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) {
+        // Page-protection mode: a write to a PAGE_EXECUTE_READ .text page by the packer's
+        // decryption stub. Restore RW so the write can complete, arm a per-page DR2 write
+        // watchpoint, and let the write finish - DR2 then fires and the single-step handler
+        // scans the (now decrypted) page and restores EXECUTE_READWRITE.
+        if (g_pageProtectionActive && ep->ExceptionRecord->ExceptionInformation &&
+            ep->ExceptionRecord->ExceptionInformation[0] == 1 &&   // 1 = write access
+            ep->ContextRecord) {
+            const uintptr_t faultAddr = static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+            if (faultAddr >= g_exeBase) {
+                const uintptr_t pg = faultAddr & ~static_cast<uintptr_t>(0xFFF);
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<void*>(pg), &mbi, sizeof(mbi)) >= sizeof(mbi) &&
+                    mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_EXECUTE_READ) {
+                    DWORD oldProt{};
+                    if (DirectVirtualProtect(reinterpret_cast<void*>(pg), 0x1000, PAGE_READWRITE, &oldProt)) {
+                        ep->ContextRecord->Dr2 = static_cast<DWORD64>(pg);
+                        ep->ContextRecord->Dr7 = (ep->ContextRecord->Dr7 & ~0x60010u) | 0x60010u;
+                        g_pageWriteTrapPage = pg;
+                        g_pageWriteTrapArmed = 1;
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
+            }
+        }
         uintptr_t site = 0;
         if (InSlabInfo(static_cast<uintptr_t>(ep->ContextRecord->Rip), site)) {
             static volatile LONG n = 0;
@@ -5345,6 +7538,21 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
     return VehFallback(ep);          // было: return ok ? ... : EXCEPTION_CONTINUE_SEARCH; EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Debug watchpoints (DR0/DR2/DR3) live in the per-thread debug registers: clear them on every thread
+// before the VEH is removed, so a late shutdown cannot leave a dangling single-step behind.
+static void DisarmEntryBreakpoint() noexcept {
+    if (!g_entryWatchArmed) return;
+    ThreadSet ts;
+    if (!SuspendAll(ts)) return;
+    for (HANDLE h : ts.h) {
+        CONTEXT c{};
+        c.ContextFlags = CONTEXT_ALL;
+        if (GetThreadContext(h, &c)) { c.Dr0 = 0; c.Dr2 = 0; c.Dr3 = 0; c.Dr7 = 0; SetThreadContext(h, &c); }
+    }
+    g_entryWatchArmed = 0;
+    Log("entry watchpoints (DR0/DR2/DR3) disarmed\r\n");
+}
+
 static bool RestoreAll() noexcept {
     ThreadSet ts;
     if (!SuspendAll(ts)) return false;
@@ -5355,10 +7563,10 @@ static bool RestoreAll() noexcept {
         if (IpInside(ts, kv.first, si.length)) { all = false; continue; }
         auto* site = reinterpret_cast<uint8_t*>(kv.first);
         DWORD oldProt{};
-        if (!VirtualProtect(site, si.length, PAGE_EXECUTE_READWRITE, &oldProt)) { all = false; continue; }
+        if (!DirectVirtualProtect(site, si.length, PAGE_EXECUTE_READWRITE, &oldProt)) { all = false; continue; }
         std::memcpy(site, si.orig, si.length);
         FlushInstructionCache(GetCurrentProcess(), site, si.length);
-        DWORD ig{}; VirtualProtect(site, si.length, oldProt, &ig);
+        DWORD ig{}; DirectVirtualProtect(site, si.length, oldProt, &ig);
         si.patched = 0;
     }
     return all;     // trampolines stay mapped (slabs are never freed): a thread may still be inside one
@@ -5418,7 +7626,10 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     rcjit::LoadConfig();
     rcjit::g_hostSse42 = IsProcessorFeaturePresent(PF_SSE4_2_INSTRUCTIONS_AVAILABLE) != FALSE;
     rcjit::Log("RuntimeCompatJIT init: host SSE4.2=%d\r\n", rcjit::g_hostSse42 ? 1 : 0);
+    rcjit::BuildVpSyscallStub();                      // direct syscall stub (bypasses packer detours) - MUST be before InstallFmaHelper
+    rcjit::Log("init: syscall stub ready, continuing...\r\n");
 	{ int r[4]; __cpuid(r, 1); rcjit::g_hostClmul = ((r[2] >> 1) & 1) != 0; rcjit::g_hostAes = ((r[2] >> 25) & 1) != 0; }
+    rcjit::Log("init: cpuid done, before TlsAlloc\r\n");
     if (rcjit::g_tlsFast) {
         const DWORD idx = TlsAlloc();
         if (idx < 64) rcjit::g_tlsIdx = idx;                       // only the 64 TEB slots are addressable with a fixed gs: offset
@@ -5426,6 +7637,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     }
     if (HMODULE adv = LoadLibraryW(L"advapi32.dll"))
         rcjit::g_rtlGenRandom = reinterpret_cast<rcjit::RtlGenRandom_t>(GetProcAddress(adv, "SystemFunction036"));
+    rcjit::Log("init: before VirtualAlloc YMM shadow\r\n");
     rcjit::g_ymmShadowAllocation = VirtualAlloc(nullptr, rcjit::kRuntimeAllocationBytes,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!rcjit::g_ymmShadowAllocation) {
@@ -5442,6 +7654,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
         ReleaseSRWLockExclusive(&rcjit::g_lock);
         return FALSE;
     }
+    rcjit::Log("init: before InstallFmaHelper\r\n");
     if (!rcjit::g_emitter->InstallFmaHelper()) {
         delete rcjit::g_emitter; rcjit::g_emitter = nullptr;
         VirtualFree(rcjit::g_ymmShadowAllocation, 0, MEM_RELEASE);
@@ -5451,6 +7664,7 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
         return FALSE;
     }
 	    for (auto& sl : rcjit::g_slabs) rcjit::RegisterSlabUnwind(&sl);
+    rcjit::Log("init: before AddVectoredExceptionHandler\r\n");
     rcjit::g_veh = AddVectoredExceptionHandler(1, rcjit::VehHandler);
     if (!rcjit::g_veh) {
         delete rcjit::g_emitter; rcjit::g_emitter = nullptr;
@@ -5462,12 +7676,14 @@ BOOL WINAPI RuntimeCompatJIT_Initialize(void) {
     }
 	rcjit::g_prevUef = SetUnhandledExceptionFilter(rcjit::CrashFilter);   // the game may replace it with its own filter
     rcjit::g_initialized = true;
+    rcjit::Log("hook counters: ipfpAvx=%ld ipfpAvx2=%ld gexsf=%ld\r\n",
+        rcjit::g_ipfpAvxCalls, rcjit::g_ipfpAvx2Calls, rcjit::g_gexsfCalls);
     rcjit::SetStatus(ERROR_SUCCESS, "RuntimeCompatJIT initialized; lazy AVX/AVX2/FMA/F16C/BMI translation enabled");
     ReleaseSRWLockExclusive(&rcjit::g_lock);
     InterlockedExchange(&rcjit::g_stopWorker, 0);
     if (!rcjit::g_hotEvent) rcjit::g_hotEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     rcjit::EarlyInstall();                       // CPUID/XGETBV/TZCNT/LZCNT traps + import hooks
-	if (rcjit::g_inlineHook) rcjit::InlineHookIpfp();
+    if (rcjit::g_inlineHook) rcjit::InlineHookIpfp();
     if (rcjit::g_scanModules) rcjit::RegisterModuleNotifications();
     rcjit::g_worker = CreateThread(nullptr, 0, rcjit::WorkerMain, nullptr, 0, nullptr);
     return TRUE;
@@ -5489,15 +7705,17 @@ BOOL WINAPI RuntimeCompatJIT_Shutdown(void) {
         return FALSE;
     }
     rcjit::RestoreTraps();
-	rcjit::g_failedSites.clear();
+    rcjit::g_failedSites.clear();
     rcjit::g_doneMods.clear(); rcjit::g_funcCache.clear(); rcjit::g_rwxPages.clear();
+    AcquireSRWLockExclusive(&rcjit::g_trapLock); rcjit::g_scannedPages.clear(); ReleaseSRWLockExclusive(&rcjit::g_trapLock);
     AcquireSRWLockExclusive(&rcjit::g_modLock);
-    rcjit::g_pendingMods.clear(); rcjit::g_unloadedMods.clear();
+    rcjit::g_pendingMods.clear(); rcjit::g_unloadedMods.clear(); rcjit::g_packedMods.clear();
     ReleaseSRWLockExclusive(&rcjit::g_modLock);
     if (rcjit::g_tlsIdx != TLS_OUT_OF_INDEXES) { TlsFree(rcjit::g_tlsIdx); rcjit::g_tlsIdx = TLS_OUT_OF_INDEXES; }
     if (rcjit::g_hotEvent) { CloseHandle(rcjit::g_hotEvent); rcjit::g_hotEvent = nullptr; }
     rcjit::g_sites.clear();
     AcquireSRWLockExclusive(&rcjit::g_hotLock); rcjit::g_hot.clear(); ReleaseSRWLockExclusive(&rcjit::g_hotLock);
+    rcjit::DisarmEntryBreakpoint();
     if (rcjit::g_veh) RemoveVectoredExceptionHandler(rcjit::g_veh);
     rcjit::g_veh = nullptr;
     rcjit::UnhookAll();
