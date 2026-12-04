@@ -6489,10 +6489,16 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
         // ScanOnePage is never called and CPUID constants in the game image are never patched.
         {
             const size_t protectedPages = ProtectImageTextPages();
-            if (protectedPages > 0) {
-                InterlockedExchange(&g_pageProtectionActive, 1);
+            // Always activate page-protection mode, even if 0 pages were changed:
+            // game image .text pages may already be PAGE_EXECUTE_READ. VMProtect's
+            // decryption writes to them will AV; the VEH handler must process those AVs
+            // (restore RW, arm DR2, scan+patch the decrypted page). If g_pageProtectionActive
+            // stays 0, the AV handler returns EXCEPTION_CONTINUE_SEARCH and the write fails.
+            InterlockedExchange(&g_pageProtectionActive, 1);
+            if (protectedPages > 0)
                 Log("page protection: %zu image .text page(s) set to EXECUTE_READ\r\n", protectedPages);
-            }
+            else
+                Log("page protection: image .text pages already EXECUTE_READ (0 changed), AV handler armed\r\n");
         }
         // After entry scan: DO NOT arm VM stub write watchpoints on the entry region.
         // VMProtect writes to the VM stub entry page (0x15DE...) on EVERY VM cycle (re-encrypt/
