@@ -4708,14 +4708,15 @@ const bool isExe = (ti.modBase == 0 || ti.modBase == g_exeBase);
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
         if (!RestoreTrapAt(addr)) return EXCEPTION_CONTINUE_SEARCH;
         RunEntryScan(addr);
-        // ArmVmStubWatchpoints sets DR2/DR3 via SetThreadContext on all threads, but the VEH
-        // framework applies ep->ContextRecord on EXCEPTION_CONTINUE_EXECUTION. Set them directly
-        // here so the current thread's context has the VM stub write watchpoints armed (DR0 cleared).
+        // Clear DR0 (entry execute) from the current thread's context. No VM stub write
+        // watchpoints are armed (g_vmStubWatchArmed=0) — arming them on the entry region
+        // causes an infinite trap loop because VMProtect writes there on every VM cycle.
+        // The worker thread's periodic scans handle re-patching via VerifyAndRepatchSites
+        // and ScanAndPatchVmProtectCpuid.
         ep->ContextRecord->Dr0 = 0;
-        uint32_t dr7 = ep->ContextRecord->Dr7 & ~(0x1u | 0x60010u | 0x180040u);
-        if (g_vmStubWatchPages[0]) { ep->ContextRecord->Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]); dr7 |= 0x60010u; }
-        if (g_vmStubWatchPages[1]) { ep->ContextRecord->Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]); dr7 |= 0x180040u; }
-        ep->ContextRecord->Dr7 = dr7;
+        ep->ContextRecord->Dr2 = 0;
+        ep->ContextRecord->Dr3 = 0;
+        ep->ContextRecord->Dr7 = ep->ContextRecord->Dr7 & ~(0x1u | 0x60010u | 0x180040u);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     case kTrapTzcnt:
@@ -6493,11 +6494,16 @@ static bool RunEntryScan(uintptr_t triggerAddr) noexcept {
                 Log("page protection: %zu image .text page(s) set to EXECUTE_READ\r\n", protectedPages);
             }
         }
-        // After entry scan: arm VM stub write watchpoints (DR2/DR3) on the critical CPUID
-        // constant pages. VMProtect re-encrypts these on every VM cycle; the write watchpoint
-        // catches the decryption and we re-patch immediately in the VEH handler.
+        // After entry scan: DO NOT arm VM stub write watchpoints on the entry region.
+        // VMProtect writes to the VM stub entry page (0x15DE...) on EVERY VM cycle (re-encrypt/
+        // decrypt), so a write watchpoint there fires constantly and traps the game in an
+        // infinite single-step loop — the game never passes the entry point and hangs.
+        // The entry scan above already patched all CPUID constants on the decrypted pages.
+        // The worker thread's periodic scans (VerifyAndRepatchSites every 50ms +
+        // ScanAndPatchVmProtectCpuid every 500ms) handle re-patching any constants VMProtect
+        // restores. Select the watch pages for reference but do not arm them.
         SelectVmStubWatchPages();
-        ArmVmStubWatchpoints();
+        // g_vmStubWatchArmed stays 0 — no DR2/DR3 write watchpoints on the entry region.
     }
     InterlockedExchange(&g_entryScanBusy, 0);
     return true;
@@ -7438,14 +7444,13 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
         // cleared but nothing re-armed it -> re-arm from the current window so it is not deaf to the
         // next decryption write.
         RunEntryScan(trigger);
-        // ArmVmStubWatchpoints sets DR2/DR3 via SetThreadContext, but the VEH framework applies
-        // ep->ContextRecord on EXCEPTION_CONTINUE_EXECUTION. Set the VM stub watchpoints directly
-        // here so the current thread's context is correct (DR0 already cleared above).
-        if (g_vmStubWatchArmed && ep->ContextRecord) {
-            uint32_t dr7 = ep->ContextRecord->Dr7 & ~(0x60010u | 0x180040u);
-            if (g_vmStubWatchPages[0]) { ep->ContextRecord->Dr2 = static_cast<DWORD64>(g_vmStubWatchPages[0]); dr7 |= 0x60010u; }
-            if (g_vmStubWatchPages[1]) { ep->ContextRecord->Dr3 = static_cast<DWORD64>(g_vmStubWatchPages[1]); dr7 |= 0x180040u; }
-            ep->ContextRecord->Dr7 = dr7;
+        // DR0 was already cleared above. No VM stub write watchpoints are armed
+        // (g_vmStubWatchArmed=0) — clear any stale DR2/DR3 bits so the game can continue
+        // execution without being trapped. Periodic worker scans handle re-patching.
+        if (ep->ContextRecord) {
+            ep->ContextRecord->Dr2 = 0;
+            ep->ContextRecord->Dr3 = 0;
+            ep->ContextRecord->Dr7 = ep->ContextRecord->Dr7 & ~(0x60010u | 0x180040u);
         }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
